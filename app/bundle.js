@@ -31486,17 +31486,26 @@
     const pt = await crypto.subtle.decrypt({ name: "AES-GCM", iv: unb64(blob.iv) }, key, unb64(blob.data));
     return Buffer.from(pt);
   }
-  function buildSignedTx({ network, seed: seed2, utxos, toAddress, amountSat, feeSat }) {
+  function buildSignedTx({ network, seed: seed2, utxos, toAddress, amountSat, feeSat, protectedOutpoints = [], allowProtectedOutpoints = [], runestone = null }) {
     if (!isValidAddress(toAddress, network)) throw new Error("Invalid destination address for " + network.bech32);
     const total = utxos.reduce((s, u) => s + u.value, 0);
     const changeSat = total - amountSat - feeSat;
     if (changeSat < 0) throw new Error(`Insufficient funds: have ${total}, need ${amountSat + feeSat}`);
     if (changeSat > 0 && changeSat < 546) throw new Error("Change would be dust \u2014 raise the amount or fee");
+    const locked = new Set((protectedOutpoints instanceof Set ? [...protectedOutpoints] : protectedOutpoints || []).map((k) => String(k)));
+    const allowed = new Set((allowProtectedOutpoints instanceof Set ? [...allowProtectedOutpoints] : allowProtectedOutpoints || []).map((k) => String(k)));
+    for (const u of utxos) {
+      const k = outpointKey(u.txid, u.vout);
+      if (locked.has(k) && !allowed.has(k)) {
+        throw new Error(`Refusing to spend protected UTXO ${k} (holds an inscription or Rune) \u2014 move it with buildRuneSplitTx, never as an ordinary input`);
+      }
+    }
     const keys = utxos.map((u) => deriveTaproot(seed2, network, u.derivation));
     const tx = new Transaction();
     tx.version = 2;
     for (const u of utxos) tx.addInput(Buffer.from(u.txid, "hex").reverse(), u.vout, 4294967295);
     tx.addOutput(address_exports.toOutputScript(toAddress, network), BigInt(amountSat));
+    if (runestone) tx.addOutput(runestone, 0n);
     if (changeSat > 0) {
       const changeKey = deriveTaproot(seed2, network, { account: 0, change: 1, index: 0 });
       tx.addOutput(changeKey.output, BigInt(changeSat));
@@ -31520,6 +31529,26 @@
   function decodeTx(hex) {
     const tx = Transaction.fromHex(hex);
     return { txid: tx.getId(), hex, inputs: tx.ins.length, outputs: tx.outs.length };
+  }
+  function outpointKey(txid, vout) {
+    return `${txid}:${vout}`;
+  }
+  function selectSpendableUtxos(utxos, amountSat, feeSat, protectedOutpoints = []) {
+    const locked = new Set((protectedOutpoints instanceof Set ? [...protectedOutpoints] : protectedOutpoints || []).map((k) => String(k)));
+    const spendable = utxos.filter((u) => !locked.has(outpointKey(u.txid, u.vout)));
+    spendable.sort((a, b) => a.value - b.value || (a.txid < b.txid ? -1 : a.txid > b.txid ? 1 : a.vout - b.vout));
+    const need = amountSat + feeSat;
+    const picked = [];
+    let total = 0;
+    for (const u of spendable) {
+      picked.push(u);
+      total += u.value;
+      if (total >= need) break;
+    }
+    if (total < need) {
+      throw new Error(`Insufficient spendable funds: have ${total}, need ${need} (${utxos.length - spendable.length} protected UTXO(s) excluded \u2014 they hold an inscription or Rune)`);
+    }
+    return picked;
   }
 
   // app/app.js
@@ -31675,6 +31704,7 @@
       $("pane-" + t).classList.toggle("hidden", t !== name);
     }
     if (name === "history") refreshHistory();
+    if (name === "runes") refreshRunes();
   }
   for (const t of ["receive", "send", "history", "runes"]) $("tab-" + t).onclick = () => setTab(t);
   function setChain(kind, chain2) {
@@ -31777,6 +31807,31 @@
       list.innerHTML = `<p class="sub">History unavailable: ${escapeHtml(e.message)}</p>`;
     }
   }
+  async function refreshRunes() {
+    const list = $("runes-list");
+    list.innerHTML = '<p class="sub">Loading\u2026</p>';
+    try {
+      const addrs = scanAddresses("kat").map((a) => a.address);
+      const r = await bridge("/api/runes", { chain: "kat", addresses: addrs });
+      if (!r.connected) {
+        list.innerHTML = `<div class="note"><b>Not connected yet.</b> ${escapeHtml(r.reason || "ord index not connected.")} Rune balances need the ord index \u2014 this tab shows nothing until it is live. No balance here is real until then, and none is invented.</div>`;
+        return;
+      }
+      let html = "";
+      if (r.runes.length) {
+        html += r.runes.map((x) => `<div class="tx"><div class="amt in"><img class="logo-inline" src="../assets/kat-emblem.png" alt="KAT"> ${escapeHtml(x.amount)} ${escapeHtml(x.symbol || "")} ${escapeHtml(x.name)}</div><div class="sub">KAT rune \xB7 from the local ord index</div></div>`).join("");
+      } else {
+        html += '<p class="sub">No runes in this wallet yet.</p>';
+      }
+      if (r.inscriptions.length) {
+        html += "<h3>Inscriptions</h3>" + r.inscriptions.map((ins) => `<div class="tx"><div class="mono">${escapeHtml(ins.id)}</div><div class="sub">at ${escapeHtml(ins.address)}</div></div>`).join("");
+      }
+      html += '<p class="sub">Locked: the outputs holding these Runes and inscriptions are protected \u2014 ordinary sends never spend them. Move a Rune with a split (Runestone) transfer, never as a normal input.</p>';
+      list.innerHTML = html;
+    } catch (e) {
+      list.innerHTML = `<p class="sub">Runes unavailable: ${escapeHtml(e.message)}</p>`;
+    }
+  }
   $("btn-review-send").onclick = async () => {
     clearMsg();
     $("send-result").innerHTML = "";
@@ -31785,14 +31840,21 @@
     if (!isValidAddress(to, net(sendChain))) return showErr("That address is not valid for " + sendChain.toUpperCase() + " regtest.");
     if (!amount || amount <= 0) return showErr("Enter an amount greater than 0.");
     try {
-      const utxos = (await bridge("/api/utxos", { chain: sendChain, addresses: scanAddresses(sendChain) })).utxos;
+      const res = await bridge("/api/utxos", { chain: sendChain, addresses: scanAddresses(sendChain) });
+      if (sendChain === "kat" && !res.protectedKnown) {
+        return showErr("Cannot verify which UTXOs hold Runes or inscriptions \u2014 the ord index is unreachable (" + (res.protectedReason || "unknown") + "). Send blocked to protect them. Start the ord server and try again.");
+      }
+      const protectedSet = new Set((res.utxos || []).filter((u) => u.protected).map((u) => outpointKey(u.txid, u.vout)));
       const amountSat = Math.round(amount * 1e8);
-      const hex = buildSignedTx({ network: net(sendChain), seed, utxos, toAddress: to, amountSat, feeSat: FEE_SAT });
+      const spendable = selectSpendableUtxos(res.utxos, amountSat, FEE_SAT, protectedSet);
+      const hex = buildSignedTx({ network: net(sendChain), seed, utxos: spendable, toAddress: to, amountSat, feeSat: FEE_SAT, protectedOutpoints: protectedSet });
       const decoded = decodeTx(hex);
       pendingSend = { hex, chain: sendChain };
+      const lockedNote = protectedSet.size ? `
+Protected (locked, never spent): ${protectedSet.size} UTXO(s) holding a Rune or inscription` : "";
       $("send-summary").textContent = `Send ${fmt(amountSat)} ${sendChain.toUpperCase()} to ${to}
 Fee ${fmt(FEE_SAT)} ${sendChain.toUpperCase()}
-Inputs: ${decoded.inputs} \xB7 Outputs: ${decoded.outputs}
+Inputs: ${decoded.inputs} \xB7 Outputs: ${decoded.outputs}${lockedNote}
 Tx size: ${hex.length / 2} bytes (signed on this device)`;
       $("send-review").classList.remove("hidden");
     } catch (e) {
@@ -31820,12 +31882,14 @@ Tx size: ${hex.length / 2} bytes (signed on this device)`;
   };
   $("btn-refresh").onclick = () => refreshAll();
   $("btn-refresh-history").onclick = () => refreshHistory();
+  $("btn-refresh-runes").onclick = () => refreshRunes();
   $("btn-kat-details").onclick = () => {
     $("kat-details").classList.toggle("hidden");
   };
   async function refreshAll() {
     await refreshBalances();
     await refreshNodeStatus();
+    await refreshRunes();
     showRecvAddr();
   }
   $("contributor-toggle").onchange = (e) => {
