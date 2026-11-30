@@ -15,7 +15,7 @@ BTC_DIR="$HOME_DIR/workspace/kat-wallet/tools/btc-regtest"
 mkdir -p "$KAT_DIR"
 if ! "$KAT_CLI" -datadir="$KAT_DIR" -chain=regtest -rpcport=19446 getblockchaininfo >/dev/null 2>&1; then
   "$KAT_BIN" -datadir="$KAT_DIR" -chain=regtest -listen=0 -dnsseed=0 \
-    -port=19445 -rpcport=19446 -fallbackfee=0.00001 \
+    -port=19445 -rpcport=19446 -fallbackfee=0.00001 -txindex=1 \
     -blockfilterindex=1 -peerblockfilters=1 -daemon
   echo "KAT node starting…"
 fi
@@ -38,8 +38,12 @@ for i in $(seq 1 30); do
 done
 
 # --- miner wallets (for funding test addresses) ---
+# createwallet errors (|| true) when the wallet already exists after a
+# restart — but a restart does NOT auto-load it, so load it explicitly.
 "$KAT_CLI" -datadir="$KAT_DIR" -chain=regtest -rpcport=19446 createwallet miner >/dev/null 2>&1 || true
+"$KAT_CLI" -datadir="$KAT_DIR" -chain=regtest -rpcport=19446 loadwallet miner >/dev/null 2>&1 || true
 "$BTC_CLI" -datadir="$BTC_DIR" -chain=regtest -rpcport=18443 createwallet miner >/dev/null 2>&1 || true
+"$BTC_CLI" -datadir="$BTC_DIR" -chain=regtest -rpcport=18443 loadwallet miner >/dev/null 2>&1 || true
 
 echo "KAT regtest: $($KAT_CLI -datadir="$KAT_DIR" -chain=regtest -rpcport=19446 getblockchaininfo | grep '"blocks"')"
 echo "BTC regtest: $($BTC_CLI -datadir="$BTC_DIR" -chain=regtest -rpcport=18443 getblockchaininfo | grep '"blocks"')"

@@ -186,8 +186,9 @@
 
     <div class="card hidden" id="pane-runes">
       <h2>Runes &amp; inscriptions</h2>
-      <div class="note"><b>Not connected yet.</b> Rune balances need the ord index — the ord fork (Step 3) is still being built. This tab shows nothing until that index is live. No balance here is real until then, and none is invented.</div>
-      <p class="sub">Planned: RTBNXH•GENESIS (KAT, seeded at genesis) and your Bitcoin runes such as BAW.</p>
+      <div id="runes-list"><p class="sub">Loading…</p></div>
+      <p class="sub">KAT runes come from the local ord index — no balance here is real until the index says so, and none is invented. Bitcoin runes such as BAW need a Bitcoin ord index, which is not connected on regtest.</p>
+      <button id="btn-refresh-runes" class="secondary">Refresh runes</button>
     </div>
 
     <details class="card">

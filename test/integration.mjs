@@ -5,7 +5,7 @@
 // wallet code through the bridge. Prints txids + balances as evidence.
 // Run: node test/integration.mjs   (nodes + bridge must be running)
 import fs from 'node:fs';
-import { mnemonicToSeed, getReceiveAddress, buildSignedTx, NETWORKS } from '../src/core.js';
+import { mnemonicToSeed, getReceiveAddress, getChangeAddress, buildSignedTx, buildRuneSplitTx, selectSpendableUtxos, outpointKey, NETWORKS } from '../src/core.js';
 
 const HOME = process.env.HOME || '/home/hatch';
 const BRIDGE = 'http://127.0.0.1:8787';
@@ -90,14 +90,107 @@ async function main() {
   if (katBal.confirmedSat !== katBefore0 + 50 * 1e8) throw new Error('KAT funding balance mismatch');
 
   const katUtxos = await bridge('/api/utxos', { chain: 'kat', addresses: [{ address: katAddr0, derivation: { account: 0, change: 0, index: 0 } }] });
-  console.log('KAT UTXOs found:', katUtxos.utxos.length, JSON.stringify(katUtxos.utxos.map((u) => ({ txid: u.txid.slice(0, 12), vout: u.vout, value: u.value }))));
-  const katHex = buildSignedTx({ network: NETWORKS.katRegtest, seed, utxos: katUtxos.utxos, toAddress: katAddr1, amountSat: 10 * 1e8, feeSat: 1000 });
+  console.log('KAT UTXOs found:', katUtxos.utxos.length, JSON.stringify(katUtxos.utxos.map((u) => ({ txid: u.txid.slice(0, 12), vout: u.vout, value: u.value, protected: u.protected }))));
+  if (!katUtxos.protectedKnown) throw new Error('coin control: ord index unreachable — KAT send blocked, not spent blind');
+  // Protected set covers BOTH receive addresses: a Rune that moved to
+  // receive[1] in an earlier run is still locked.
+  const katUtxos1 = await bridge('/api/utxos', { chain: 'kat', addresses: [{ address: katAddr1, derivation: { account: 0, change: 0, index: 1 } }] });
+  const protectedKeys = new Set([...katUtxos.utxos, ...katUtxos1.utxos].filter((u) => u.protected).map((u) => outpointKey(u.txid, u.vout)));
+  console.log('KAT protected UTXOs (locked):', [...protectedKeys].map((k) => k.slice(0, 12)));
+  if (protectedKeys.size < 3) throw new Error(`coin control: expected >=3 protected UTXOs (inscription + 2 rune mints), got ${protectedKeys.size}`);
+  // Ordinary send: selection must exclude every protected UTXO.
+  const spendable = selectSpendableUtxos(katUtxos.utxos, 10 * 1e8, 1000, protectedKeys);
+  const katHex = buildSignedTx({ network: NETWORKS.katRegtest, seed, utxos: spendable, toAddress: katAddr1, amountSat: 10 * 1e8, feeSat: 1000, protectedOutpoints: protectedKeys });
   const katTx = await bridge('/api/broadcast', { chain: 'kat', hex: katHex });
   console.log('KAT wallet send txid:', katTx.txid);
   await minePaced('kat', katMiner, 1);
+  // The ordinary send confirmed: receive[1] is up exactly 10 KAT. (Checked
+  // HERE, before the split — the split moves a 10,000-sat postage output
+  // between receive addresses and would shift this balance.)
   const katBal1 = await bridge('/api/balance', { chain: 'kat', address: katAddr1 });
   console.log('KAT receive[1] balance via bridge:', katBal1.confirmedSat / 1e8, 'KAT (expect before + 10 =', (katBefore1 + 10 * 1e8) / 1e8, ')');
   if (katBal1.confirmedSat !== katBefore1 + 10 * 1e8) throw new Error('KAT send did not confirm');
+  // REGRESSION: the send must not have consumed a protected UTXO, and the
+  // protected UTXOs must still be unspent afterwards.
+  const sendBlock = await rpc('kat', 'getblock', [(await rpc('kat', 'getblockchaininfo')).bestblockhash, 2]);
+  const sentTx = sendBlock.tx.find((t) => t.txid === katTx.txid);
+  const spentKeys = sentTx.vin.map((i) => outpointKey(i.txid, i.vout));
+  const violated = spentKeys.filter((k) => protectedKeys.has(k));
+  if (violated.length) throw new Error(`coin control REGRESSION: ordinary send spent protected UTXO(s): ${violated.join(', ')}`);
+  const katUtxosAfter = await bridge('/api/utxos', { chain: 'kat', addresses: [
+    { address: katAddr0, derivation: { account: 0, change: 0, index: 0 } },
+    { address: katAddr1, derivation: { account: 0, change: 0, index: 1 } },
+  ] });
+  const stillThere = [...protectedKeys].filter((k) => katUtxosAfter.utxos.some((u) => outpointKey(u.txid, u.vout) === k));
+  if (stillThere.length !== protectedKeys.size) throw new Error(`coin control REGRESSION: ${protectedKeys.size - stillThere.length} protected UTXO(s) vanished after the send`);
+  console.log('COIN CONTROL: ordinary send spent 0 protected UTXOs; all', protectedKeys.size, 'still unspent');
+  // Rune split: move a KILLAH•AUDIO•TOOLS UTXO to the other receive address
+  // with a Runestone edict, paying the fee from the (ordinary) change UTXO.
+  // This is the ONLY sanctioned way to spend a protected UTXO. The source
+  // address is found, not assumed: after the first run the KILLAH balance
+  // lives at receive[1], so a re-run splits it back to receive[0].
+  const scanAddrs = [
+    { address: katAddr0, derivation: { account: 0, change: 0, index: 0 } },
+    { address: katAddr1, derivation: { account: 0, change: 0, index: 1 } },
+  ];
+  const scanUtxos = await bridge('/api/utxos', { chain: 'kat', addresses: scanAddrs });
+  // Prefer a PURE KILLAH UTXO (no other Rune, no inscription). A mixed bundle
+  // (the pre-fix send's output holds KILLAH + GENESIS + the first inscription)
+  // moves as one: unallocated Runes follow the first output by the default
+  // pointer, and the inscription rides its sat — so the GENESIS assertions
+  // below only apply when the chosen UTXO is pure.
+  const killahCands = scanUtxos.utxos.filter((u) => u.runes && u.runes['KILLAH•AUDIO•TOOLS']);
+  const pure = killahCands.filter((u) => Object.keys(u.runes).length === 1 && !(u.inscriptions || []).length);
+  const killahUtxo = pure[0] || killahCands[0];
+  if (!killahUtxo) throw new Error('split: no KILLAH UTXO found at receive[0] or receive[1]');
+  const mixedBundle = Object.keys(killahUtxo.runes).length > 1 || (killahUtxo.inscriptions || []).length > 0;
+  const killahAddr = killahUtxo.derivation.index === 0 ? katAddr0 : katAddr1;
+  const splitDest = killahAddr === katAddr0 ? katAddr1 : katAddr0;
+  const runeIdRes = await fetch('http://127.0.0.1:18081/rune/KILLAH%E2%80%A2AUDIO%E2%80%A2TOOLS', { headers: { Accept: 'application/json' } });
+  const runeId = (await runeIdRes.json()).id;
+  const runeAmount = String(killahUtxo.runes['KILLAH•AUDIO•TOOLS'].amount);
+  const runeTotal = async (addr) => {
+    const r = await bridge('/api/runes', { chain: 'kat', addresses: [addr] });
+    const x = r.runes.find((y) => y.name === 'KILLAH•AUDIO•TOOLS');
+    return x ? BigInt(x.amount) : 0n;
+  };
+  const genesisTotal = async (addr) => {
+    const r = await bridge('/api/runes', { chain: 'kat', addresses: [addr] });
+    const x = r.runes.find((y) => y.name === 'RTBNXH•GENESIS');
+    return x ? BigInt(x.amount) : 0n;
+  };
+  const destBefore = await runeTotal(splitDest);
+  const srcBefore = await runeTotal(killahAddr);
+  const genesisSrcBefore = await genesisTotal(killahAddr);
+  const genesisDestBefore = await genesisTotal(splitDest);
+  const changeUtxos = await bridge('/api/utxos', { chain: 'kat', addresses: [{ address: getChangeAddress(seed, NETWORKS.katRegtest, 0), derivation: { account: 0, change: 1, index: 0 } }] });
+  const feeUtxo = [...changeUtxos.utxos].filter((u) => !u.protected).sort((a, b) => b.value - a.value)[0];
+  if (!feeUtxo) throw new Error('split: no spendable fee UTXO at change[0]');
+  const splitHex = buildRuneSplitTx({
+    network: NETWORKS.katRegtest, seed, runeUtxo: killahUtxo, feeUtxo,
+    toAddress: splitDest, feeSat: 1000, runeId, runeAmount, protectedOutpoints: protectedKeys,
+  });
+  const splitTx = await bridge('/api/broadcast', { chain: 'kat', hex: splitHex });
+  console.log('KAT rune split txid:', splitTx.txid, `(KILLAH•AUDIO•TOOLS ${runeAmount} ${runeId} ${killahAddr.slice(0, 12)} -> ${splitDest.slice(0, 12)})`);
+  await minePaced('kat', katMiner, 1);
+  // Poll until the ord index (5s poll) has caught up: the destination total
+  // must rise by exactly the split amount.
+  let destAfter = destBefore;
+  for (let i = 0; i < 6; i++) {
+    destAfter = await runeTotal(splitDest);
+    if (destAfter === destBefore + BigInt(runeAmount)) break;
+    await new Promise((r) => setTimeout(r, 5000));
+  }
+  if (destAfter !== destBefore + BigInt(runeAmount)) throw new Error(`split: destination should hold ${destBefore + BigInt(runeAmount)} KILLAH•AUDIO•TOOLS, got ${destAfter}`);
+  const srcAfter = await runeTotal(killahAddr);
+  if (srcAfter !== srcBefore - BigInt(runeAmount)) throw new Error(`split: source should hold ${srcBefore - BigInt(runeAmount)} KILLAH•AUDIO•TOOLS, got ${srcAfter}`);
+  if ((await genesisTotal(killahAddr)) !== genesisSrcBefore) {
+    if (!mixedBundle) throw new Error('split: RTBNXH•GENESIS at the source must be untouched by a pure KILLAH split');
+    // Mixed bundle: GENESIS rode the default pointer to the destination.
+    if ((await genesisTotal(splitDest)) !== genesisDestBefore + 1n) throw new Error('split: mixed bundle should carry its GENESIS to the destination');
+  }
+  if ((await genesisTotal(splitDest)) !== genesisDestBefore && !mixedBundle) throw new Error('split: RTBNXH•GENESIS at the destination must be untouched by a pure KILLAH split');
+  console.log('RUNE SPLIT: KILLAH•AUDIO•TOOLS', runeAmount, 'moved cleanly; GENESIS', mixedBundle ? 'rode along (mixed bundle, expected)' : 'untouched');
   const katHist = await bridge('/api/history', { chain: 'kat', address: katAddr0 });
   console.log('KAT history entries (wallet-wide):', katHist.transactions.length, JSON.stringify(katHist.transactions.map((t) => t.txid.slice(0, 8))));
   // receive[0] got the 50 KAT funding AND sent 10 KAT — both must show.

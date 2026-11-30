@@ -50,6 +50,26 @@ function rpc(chain, method, params = [], wallet = null) {
 
 const toSats = (coins) => Math.round(coins * 1e8);
 
+// --- ord index (KAT Runes + inscriptions). Dev-only: the bridge queries the
+// local ord server (Step 3 fork) over its HTTP JSON API. If ord is down, the
+// /api/runes endpoint says so honestly — never an invented balance.
+const ORD = {
+  httpUrl: process.env.ORD_HTTP_URL || 'http://127.0.0.1:18081',
+};
+
+async function ordJson(path) {
+  const res = await fetch(`${ORD.httpUrl}${path}`, { headers: { Accept: 'application/json' } });
+  if (!res.ok) throw new Error(`ord ${path}: HTTP ${res.status}`);
+  return res.json();
+}
+
+// Sum two rune amounts (divisibility-0 integers via BigInt; decimal fallback).
+function sumRuneAmount(a, b) {
+  if (/^\d+$/.test(a) && /^\d+$/.test(b)) return (BigInt(a) + BigInt(b)).toString();
+  const n = Number(a) + Number(b);
+  return Number.isInteger(n) ? String(n) : String(n);
+}
+
 // Watch-only wallet for history (created once per chain, on demand).
 const watchReady = new Set();
 async function ensureWatchWallet(chain) {
@@ -132,7 +152,43 @@ const routes = {
         utxos.push({ txid: t.txid, vout: t.vout, value: toSats(t.amount), scriptPubKey: t.scriptPubKey, derivation: a.derivation });
       }
     }
-    return { chain, utxos };
+    // Coin control (KAT only): ask the local ord index what each of THESE
+    // outpoints holds. An outpoint with an inscription or a Rune is
+    // PROTECTED — the app/signer must never spend it as an ordinary input
+    // (spending it that way burns the Rune and loses the inscription).
+    // Protection is computed fresh from the index on every call: no manual
+    // freeze list to go stale. An outpoint the index cannot answer for is
+    // locked too (fail closed). If the index itself is unreachable the
+    // protection state is UNKNOWN (protectedKnown: false) and the app blocks
+    // KAT sends rather than spending blind. BTC has no ord index on regtest,
+    // so its UTXOs carry protected: false with protectedKnown: false — a
+    // known gap, recorded in WALLET-NOTES.md.
+    let protectedKnown = chain !== 'kat';
+    let protectedReason = chain !== 'kat' ? 'no ord index for this chain on regtest' : null;
+    if (chain === 'kat') {
+      try {
+        await ordJson('/rune/1:0'); // liveness probe
+        for (const u of utxos) {
+          let info = null;
+          try { info = await ordJson(`/output/${u.txid}:${u.vout}`); } catch { info = null; }
+          const ins = info?.inscriptions || [];
+          const runes = info?.runes || {};
+          const runeNames = Array.isArray(runes) ? runes.map((r) => r.spaced_rune || r.name) : Object.keys(runes);
+          u.inscriptions = ins;
+          u.runes = runes;
+          u.protected = ins.length > 0 || runeNames.length > 0 || info === null;
+          if (info === null) u.protectionUnknown = true;
+        }
+        protectedKnown = true;
+      } catch (e) {
+        protectedKnown = false;
+        protectedReason = 'ord index unreachable: ' + e.message;
+        for (const u of utxos) { u.protected = false; u.inscriptions = []; u.runes = {}; }
+      }
+    } else {
+      for (const u of utxos) { u.protected = false; u.inscriptions = []; u.runes = {}; }
+    }
+    return { chain, utxos, protectedKnown, protectedReason };
   },
 
   '/api/broadcast': async ({ chain, hex }) => {
@@ -155,10 +211,36 @@ const routes = {
     return { chain, address, transactions: txs.map((t) => ({ txid: t.txid, address: t.address, amountSat: toSats(t.amount), confirmations: t.confirmations, category: t.category, time: t.time })) };
   },
 
-  '/api/runes': async ({ chain }) => {
-    // STUBBED — honest stub. The ord index (Step 3) is not built yet, so there
-    // is no Rune data source. Never invent a balance.
-    return { chain, connected: false, reason: 'ord index not connected (Step 3 ord fork still building)', runes: [] };
+  '/api/runes': async ({ chain, addresses, address }) => {
+    // Real Rune data from the local ord index (Step 3 fork). The ord server
+    // must be running with --index-runes --index-addresses against the same
+    // KAT regtest node. If ord is down, this says so honestly — never an
+    // invented balance. Only KAT has an ord index on regtest.
+    if (chain !== 'kat') {
+      return { chain, connected: false, reason: 'no ord index for this chain on regtest', runes: [], inscriptions: [] };
+    }
+    const list = (addresses && addresses.length ? addresses : address ? [address] : [])
+      .map((a) => (typeof a === 'string' ? a : a.address)).filter(Boolean);
+    try {
+      // Liveness probe: the genesis rune is seeded when the index is created.
+      await ordJson('/rune/1:0');
+      const byName = new Map();
+      const inscriptions = [];
+      for (const addr of list) {
+        const info = await ordJson(`/address/${encodeURIComponent(addr)}`);
+        for (const entry of info.runes_balances || []) {
+          const [spaced, amount, symbol] = Array.isArray(entry)
+            ? entry : [entry.spaced_rune ?? entry.name, entry.amount, entry.symbol];
+          const cur = byName.get(spaced);
+          if (cur) cur.amount = sumRuneAmount(cur.amount, String(amount));
+          else byName.set(spaced, { name: spaced, amount: String(amount), symbol: symbol ?? null });
+        }
+        for (const id of info.inscriptions || []) inscriptions.push({ id, address: addr });
+      }
+      return { chain, connected: true, runes: [...byName.values()], inscriptions };
+    } catch (e) {
+      return { chain, connected: false, reason: 'ord index unreachable: ' + e.message, runes: [], inscriptions: [] };
+    }
   },
 
   '/api/peers': async ({ chain }) => {

@@ -9,7 +9,7 @@ globalThis.Buffer = Buffer; // bitcoinjs-lib needs Buffer in the browser
 import {
   NETWORKS, generateMnemonic, validateMnemonic, mnemonicToSeed,
   deriveTaproot, isValidAddress, encryptSeed, decryptSeed,
-  buildSignedTx, decodeTx,
+  buildSignedTx, decodeTx, selectSpendableUtxos, outpointKey,
 } from '../src/core.js';
 
 const BRIDGE = 'http://127.0.0.1:8787';
@@ -141,6 +141,7 @@ function setTab(name) {
     $('pane-' + t).classList.toggle('hidden', t !== name);
   }
   if (name === 'history') refreshHistory();
+  if (name === 'runes') refreshRunes();
 }
 for (const t of ['receive', 'send', 'history', 'runes']) $('tab-' + t).onclick = () => setTab(t);
 
@@ -232,6 +233,31 @@ async function refreshHistory() {
   } catch (e) { list.innerHTML = `<p class="sub">History unavailable: ${escapeHtml(e.message)}</p>`; }
 }
 
+// ------------------------------------------------------------- runes
+async function refreshRunes() {
+  const list = $('runes-list');
+  list.innerHTML = '<p class="sub">Loading…</p>';
+  try {
+    const addrs = scanAddresses('kat').map((a) => a.address);
+    const r = await bridge('/api/runes', { chain: 'kat', addresses: addrs });
+    if (!r.connected) {
+      list.innerHTML = `<div class="note"><b>Not connected yet.</b> ${escapeHtml(r.reason || 'ord index not connected.')} Rune balances need the ord index — this tab shows nothing until it is live. No balance here is real until then, and none is invented.</div>`;
+      return;
+    }
+    let html = '';
+    if (r.runes.length) {
+      html += r.runes.map((x) => `<div class="tx"><div class="amt in"><img class="logo-inline" src="../assets/kat-emblem.png" alt="KAT"> ${escapeHtml(x.amount)} ${escapeHtml(x.symbol || '')} ${escapeHtml(x.name)}</div><div class="sub">KAT rune · from the local ord index</div></div>`).join('');
+    } else {
+      html += '<p class="sub">No runes in this wallet yet.</p>';
+    }
+    if (r.inscriptions.length) {
+      html += '<h3>Inscriptions</h3>' + r.inscriptions.map((ins) => `<div class="tx"><div class="mono">${escapeHtml(ins.id)}</div><div class="sub">at ${escapeHtml(ins.address)}</div></div>`).join('');
+    }
+    html += '<p class="sub">Locked: the outputs holding these Runes and inscriptions are protected — ordinary sends never spend them. Move a Rune with a split (Runestone) transfer, never as a normal input.</p>';
+    list.innerHTML = html;
+  } catch (e) { list.innerHTML = `<p class="sub">Runes unavailable: ${escapeHtml(e.message)}</p>`; }
+}
+
 // ------------------------------------------------------------- send
 $('btn-review-send').onclick = async () => {
   clearMsg(); $('send-result').innerHTML = '';
@@ -240,13 +266,23 @@ $('btn-review-send').onclick = async () => {
   if (!isValidAddress(to, net(sendChain))) return showErr('That address is not valid for ' + sendChain.toUpperCase() + ' regtest.');
   if (!amount || amount <= 0) return showErr('Enter an amount greater than 0.');
   try {
-    const utxos = (await bridge('/api/utxos', { chain: sendChain, addresses: scanAddresses(sendChain) })).utxos;
+    const res = await bridge('/api/utxos', { chain: sendChain, addresses: scanAddresses(sendChain) });
+    // Coin control: on KAT the bridge tells us which UTXOs hold an
+    // inscription or Rune (from the local ord index). If the index is
+    // unreachable the protection state is UNKNOWN — the send is blocked
+    // rather than risking a Rune/inscription as an ordinary input.
+    if (sendChain === 'kat' && !res.protectedKnown) {
+      return showErr('Cannot verify which UTXOs hold Runes or inscriptions — the ord index is unreachable (' + (res.protectedReason || 'unknown') + '). Send blocked to protect them. Start the ord server and try again.');
+    }
+    const protectedSet = new Set((res.utxos || []).filter((u) => u.protected).map((u) => outpointKey(u.txid, u.vout)));
     const amountSat = Math.round(amount * 1e8);
-    const hex = buildSignedTx({ network: net(sendChain), seed, utxos, toAddress: to, amountSat, feeSat: FEE_SAT });
+    const spendable = selectSpendableUtxos(res.utxos, amountSat, FEE_SAT, protectedSet);
+    const hex = buildSignedTx({ network: net(sendChain), seed, utxos: spendable, toAddress: to, amountSat, feeSat: FEE_SAT, protectedOutpoints: protectedSet });
     const decoded = decodeTx(hex);
     pendingSend = { hex, chain: sendChain };
+    const lockedNote = protectedSet.size ? `\nProtected (locked, never spent): ${protectedSet.size} UTXO(s) holding a Rune or inscription` : '';
     $('send-summary').textContent =
-      `Send ${fmt(amountSat)} ${sendChain.toUpperCase()} to ${to}\nFee ${fmt(FEE_SAT)} ${sendChain.toUpperCase()}\nInputs: ${decoded.inputs} · Outputs: ${decoded.outputs}\nTx size: ${hex.length / 2} bytes (signed on this device)`;
+      `Send ${fmt(amountSat)} ${sendChain.toUpperCase()} to ${to}\nFee ${fmt(FEE_SAT)} ${sendChain.toUpperCase()}\nInputs: ${decoded.inputs} · Outputs: ${decoded.outputs}${lockedNote}\nTx size: ${hex.length / 2} bytes (signed on this device)`;
     $('send-review').classList.remove('hidden');
   } catch (e) { showErr('Cannot build this send: ' + e.message); }
 };
@@ -267,8 +303,9 @@ $('btn-confirm-send').onclick = async () => {
 
 $('btn-refresh').onclick = () => refreshAll();
 $('btn-refresh-history').onclick = () => refreshHistory();
+$('btn-refresh-runes').onclick = () => refreshRunes();
 $('btn-kat-details').onclick = () => { $('kat-details').classList.toggle('hidden'); };
-async function refreshAll() { await refreshBalances(); await refreshNodeStatus(); showRecvAddr(); }
+async function refreshAll() { await refreshBalances(); await refreshNodeStatus(); await refreshRunes(); showRecvAddr(); }
 
 // ------------------------------------------------------------- advanced
 $('contributor-toggle').onchange = (e) => {

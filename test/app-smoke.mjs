@@ -120,6 +120,17 @@ $('tab-history').click();
 await waitFor(() => $('history-list').textContent.includes(txid.slice(0, 16)) || $('history-list').textContent.includes(txid), 'history contains send', 60000);
 console.log('history contains the UI send txid');
 
+// 8b. Runes tab shows REAL balances from the ord index (not the stub).
+$('tab-runes').click();
+await waitFor(() => $('runes-list').textContent.includes('RTBNXH•GENESIS') && $('runes-list').textContent.includes('KILLAH•AUDIO•TOOLS'), 'runes tab shows both runes', 60000);
+const runesText = $('runes-list').textContent;
+console.log('runes tab:', runesText.replace(/\n/g, ' | ').slice(0, 500));
+if (!runesText.includes('2000')) throw new Error('runes tab should show the real KILLAH•AUDIO•TOOLS wallet total (2000 = 1000 moved by the pre-fix send + 1000 re-minted; see WALLET-NOTES.md)');
+if (!runesText.includes('653e3c1848b41988cb15e68fde4eee859576843c3ec4b46c365059341444be02i0')) throw new Error('runes tab should list the inscription');
+if (!runesText.includes('7c1bec497d140b4698a5b5818cc9e096596652c7cb8b4266092eb3790aa76e43i0')) throw new Error('runes tab should list the first inscription (moved to receive[1] by the pre-fix send)');
+if (runesText.includes('Not connected yet')) throw new Error('runes tab must not show the disconnected stub when ord is live');
+console.log('Runes tab shows real ord data (GENESIS + KILLAH + inscription)');
+
 // 9. Lock + unlock round-trip with the same password.
 $('btn-lock').click();
 await waitFor(() => !$('screen-unlock').classList.contains('hidden'), 'lock screen', 10000);

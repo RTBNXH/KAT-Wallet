@@ -10,6 +10,8 @@ import {
   NETWORKS, generateMnemonic, validateMnemonic, mnemonicToSeed,
   deriveTaproot, getReceiveAddress, isValidAddress,
   encryptSeed, decryptSeed, buildSignedTx, decodeTx,
+  selectSpendableUtxos, outpointKey, encodeVarint,
+  encipherRunestoneTransfer, buildRuneSplitTx,
 } from '../src/core.js';
 
 const TEST_MNEMONIC = 'abandon '.repeat(11) + 'about';
@@ -110,4 +112,76 @@ test('decodeTx parses a known transaction', () => {
   // Empty-ish sanity: decodeTx on a real regtest tx hex is exercised in the
   // integration harness; here just check the helper rejects garbage.
   assert.throws(() => decodeTx('zz'));
+});
+
+test('coin control: selectSpendableUtxos excludes protected UTXOs, smallest-first', () => {
+  const mk = (n, v) => ({ txid: String(n).repeat(64).slice(0, 64), vout: 0, value: v, derivation: { account: 0, change: 0, index: 0 } });
+  const runeUtxo = mk('a', 10000); // holds a Rune — must never be picked
+  const big = mk('b', 5000000000);
+  const small = mk('c', 200000000);
+  const protectedSet = new Set([outpointKey(runeUtxo.txid, 0)]);
+  // Amount 1 KAT + fee: smallest-first picks the 2 KAT UTXO alone.
+  const picked = selectSpendableUtxos([runeUtxo, big, small], 100000000, 1000, protectedSet);
+  assert.deepEqual(picked.map((u) => u.txid), [small.txid]);
+  // Only protected funds cover the amount -> throws, never falls back.
+  assert.throws(() => selectSpendableUtxos([runeUtxo], 5000, 1000, protectedSet), /Insufficient spendable funds/);
+  assert.throws(() => selectSpendableUtxos([runeUtxo, small], 500000000, 1000, protectedSet), /Insufficient spendable funds/);
+});
+
+test('coin control: buildSignedTx refuses a protected input', () => {
+  const seed = mnemonicToSeed(TEST_MNEMONIC);
+  const dest = getReceiveAddress(seed, NETWORKS.btcRegtest, 5);
+  const runeUtxo = { txid: 'aa'.repeat(32), vout: 0, value: 10000, derivation: { account: 0, change: 0, index: 0 } };
+  const plain = { txid: 'bb'.repeat(32), vout: 1, value: 500000000, derivation: { account: 0, change: 0, index: 0 } };
+  const locked = new Set([outpointKey(runeUtxo.txid, 0)]);
+  assert.throws(
+    () => buildSignedTx({ network: NETWORKS.btcRegtest, seed, utxos: [runeUtxo, plain], toAddress: dest, amountSat: 100000000, feeSat: 1000, protectedOutpoints: locked }),
+    /Refusing to spend protected UTXO/,
+  );
+  // Same tx without the protected input builds fine.
+  const hex = buildSignedTx({ network: NETWORKS.btcRegtest, seed, utxos: [plain], toAddress: dest, amountSat: 100000000, feeSat: 1000, protectedOutpoints: locked });
+  assert.equal(decodeTx(hex).inputs, 1);
+});
+
+test('runestone: varint + encipher match ord (Tag::Body=0, LEB128, OP_PUSHNUM_13 magic)', () => {
+  assert.deepEqual([...encodeVarint(0)], [0x00]);
+  assert.deepEqual([...encodeVarint(118)], [0x76]);
+  assert.deepEqual([...encodeVarint(128)], [0x80, 0x01]);
+  assert.deepEqual([...encodeVarint(1000)], [0xe8, 0x07]);
+  // KILLAH•AUDIO•TOOLS 118:1, amount 1000, output 0:
+  // payload [00 76 01 e8 07 00], script 6a 5d 06 + payload.
+  assert.equal(
+    Buffer.from(encipherRunestoneTransfer({ runeId: '118:1', amount: '1000', output: 0 })).toString('hex'),
+    '6a5d06007601e80700',
+  );
+  // RTBNXH•GENESIS 1:0, amount 1, output 0: payload [00 01 00 01 00].
+  assert.equal(
+    Buffer.from(encipherRunestoneTransfer({ runeId: '1:0', amount: 1, output: 0 })).toString('hex'),
+    '6a5d050001000100',
+  );
+});
+
+test('coin control: buildRuneSplitTx moves the rune intact, fee from cardinal funds', () => {
+  const seed = mnemonicToSeed(TEST_MNEMONIC);
+  const dest = getReceiveAddress(seed, NETWORKS.katRegtest, 1);
+  const runeUtxo = { txid: 'cc'.repeat(32), vout: 1, value: 10000, derivation: { account: 0, change: 0, index: 0 }, inscriptions: [], runes: { 'KILLAH•AUDIO•TOOLS': { amount: '1000' } } };
+  const feeUtxo = { txid: 'dd'.repeat(32), vout: 0, value: 50000, derivation: { account: 0, change: 1, index: 0 } };
+  const locked = new Set([outpointKey(runeUtxo.txid, 1)]);
+  const hex = buildRuneSplitTx({
+    network: NETWORKS.katRegtest, seed, runeUtxo, feeUtxo,
+    toAddress: dest, feeSat: 1000, runeId: '118:1', runeAmount: '1000', protectedOutpoints: locked,
+  });
+  const tx = bitcoin.Transaction.fromHex(hex);
+  assert.equal(tx.ins.length, 2);
+  assert.equal(tx.outs.length, 3);
+  assert.equal(tx.outs[0].value, 10000n); // destination gets exactly the rune postage
+  assert.equal(Buffer.from(tx.outs[1].script).toString('hex'), '6a5d06007601e80700'); // runestone edict
+  assert.equal(tx.outs[1].value, 0n);
+  assert.equal(tx.outs[2].value, 49000n); // fee UTXO (50000) minus fee (1000) is the only change
+  // Guards: protected fee UTXO, inscription on the rune UTXO, same outpoint.
+  const lockedFee = new Set([outpointKey(runeUtxo.txid, 1), outpointKey(feeUtxo.txid, 0)]);
+  assert.throws(() => buildRuneSplitTx({ network: NETWORKS.katRegtest, seed, runeUtxo, feeUtxo, toAddress: dest, feeSat: 1000, runeId: '118:1', runeAmount: '1000', protectedOutpoints: lockedFee }), /Fee UTXO is protected/);
+  const inscribed = { ...runeUtxo, inscriptions: ['deadbeef'.repeat(8) + 'i0'] };
+  assert.throws(() => buildRuneSplitTx({ network: NETWORKS.katRegtest, seed, runeUtxo: inscribed, feeUtxo, toAddress: dest, feeSat: 1000, runeId: '118:1', runeAmount: '1000', protectedOutpoints: locked }), /also holds an inscription/);
+  assert.throws(() => buildRuneSplitTx({ network: NETWORKS.katRegtest, seed, runeUtxo, feeUtxo: runeUtxo, toAddress: dest, feeSat: 1000, runeId: '118:1', runeAmount: '1000', protectedOutpoints: locked }), /different outpoints/);
 });

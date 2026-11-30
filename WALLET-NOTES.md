@@ -27,11 +27,18 @@ no slashing; toddler-simple surface, advanced tucked away.
 
 ## Test evidence (2026-11-30, all regtest, test mnemonic `abandon` ×11 + `about`)
 
-**Unit tests — 9/9 pass.** BIP39 vector, BIP39 seed, BIP86 official test vector
+**Unit tests — 13/13 pass** (was 9/9; +4 coin-control tests 2026-11-30 ~21:00 EST).
+BIP39 vector, BIP39 seed, BIP86 official test vector
 (`m/86'/0'/0'/0/0` → `bc1p5cyxnuxmeuwuvkwfem96lqzszd02n6xdcjrs20cac6yqjjwudpxqkedrcr`),
 BIP86 change address, KAT HRPs per network, seed-vault round-trip + wrong-password
 fails, send failure modes (insufficient funds / dust / invalid address),
 Taproot tweak-parity regression test (see Bugs below), decodeTx rejects garbage.
+New: `selectSpendableUtxos` excludes protected UTXOs (smallest-first, deterministic);
+`buildSignedTx` refuses a protected input; runestone varint + encipher match ord
+byte-for-byte (KILLAH 118:1 amount 1000 → `6a5d06007601e80700`; GENESIS 1:0
+amount 1 → `6a5d050001000100`); `buildRuneSplitTx` shape (destination gets exactly
+the rune postage, runestone edict present, change only from the fee UTXO) + guards
+(protected fee UTXO, inscription on the rune UTXO, same outpoint).
 
 **Integration harness — PASSED** (final run 2026-11-30 ~19:30 EST):
 - KAT: funded 50 KAT, wallet sent 10 KAT → txid
@@ -52,6 +59,27 @@ node status KAT height 1127 / BTC height 206; sent **1 KAT from the UI**
 (also `c6369ba54d8b…` in the previous run); mined 1 block; balance after
 confirm **499.99993** — exactly pre-send minus the 1,000-sat fee; history
 contains the UI send; lock/unlock round-trip OK.
+
+**Ord wiring + coin control — DONE + VERIFIED 2026-11-30 ~21:30 EST** (see
+"Ord integration — DONE" below):
+- Bridge `/api/runes` now reads the live local ord index (KAT, port 18081):
+  Runes tab shows **RTBNXH•GENESIS 2 ¤** and **KILLAH•AUDIO•TOOLS 2000 K** plus
+  both inscriptions (`653e3c18…i0` at receive[0], `7c1bec49…i0` at receive[1]) —
+  all real regtest data, nothing invented. (Totals are 2 / 2000, not 1 / 1000:
+  the pre-fix send moved the first set to receive[1] and the recovery minted
+  a second set — see Bug 13.)
+- Bridge `/api/utxos` annotates every KAT UTXO with its ord holdings
+  (`protected`, `inscriptions`, `runes`) + `protectedKnown`.
+- **Integration harness — PASSED** (final run 2026-11-30 ~21:25 EST, KAT height
+  641, BTC height 513): ordinary KAT send `60b27981…` spent **0 protected
+  UTXOs** (all 4 still unspent — regression asserted on-chain); Rune split
+  `2c3521f9…` moved **1000 KILLAH•AUDIO•TOOLS** (118:1) receive[0] → receive[1]
+  with a Runestone edict, GENESIS untouched; BTC send `4b1517fc…` confirmed.
+- **App smoke test — PASSED again** (2026-11-30 ~21:30 EST): the UI send
+  review shows "Protected (locked, never spent): 4 UTXO(s)"; UI send
+  `034d6e3c…` used 1 spendable input; Runes tab shows the real balances +
+  both inscriptions + the lock note; lock/unlock round-trip OK. KAT balance
+  in UI 250.00052, BTC 4.99995; node status KAT height 644 / BTC 515.
 
 ## Bugs found and fixed during this run
 
@@ -97,6 +125,33 @@ contains the UI send; lock/unlock round-trip OK.
 11. **Receive address shown late** — it was set at the end of the async
     refresh (after balance + node-status fetches), so the UI briefly showed
     "…". It is pure derivation, so `enterMain` now shows it immediately.
+12. **Ord index needs `-txindex=1` on the KAT node** — the ord updater calls
+    `getrawtransaction` for the etch commit tx while indexing the reveal
+    block; without txindex Core refuses ("No such mempool transaction") and
+    the index stalls forever at the last good height (stuck at 117 while the
+    node was at 119). Fixed: `tools/start-regtest.sh` now passes
+    `-txindex=1` on the KAT node (index synced immediately, no `-reindex`
+    needed at 119 blocks). The ord server must also be restarted after a
+    node restart — the RPC `.cookie` regenerates and ord holds the old one
+    (HTTP 401 on every poll).
+13. **Pre-fix send moved the Runes instead of burning them (found + fixed
+    2026-11-30 ~20:40 EST)** — before coin control landed, the wallet spent
+    ALL UTXOs in every send. The integration run's 10-KAT send `466b0669…`
+    spent the inscription UTXO + both Rune mint UTXOs as ordinary inputs.
+    First recorded as "burned" — WRONG: ord's no-runestone rule assigns
+    input Runes to the tx's FIRST non-OP_RETURN output, so the 1 GENESIS +
+    1000 KILLAH + the first inscription all landed at receive[1] intact.
+    The recovery (new mints `b3036423…` GENESIS, `6861c4d9…` KILLAH + new
+    inscription `653e3c18…i0` at receive[0]) therefore created a SECOND set —
+    wallet totals are now GENESIS 2, KILLAH 2000, 2 inscriptions. That is the
+    honest state of the test wallet; the smoke test asserts those totals.
+    Lesson recorded: a no-runestone spend is a silent MOVE, not a burn —
+    which is exactly why the lock must be deterministic and fail closed.
+14. **Miner wallet not auto-loaded after a node restart** — `createwallet`
+    errors (already exists) and the wallet stays unloaded, so `getnewaddress`
+    fails ("Requested wallet does not exist"). `tools/start-regtest.sh` now
+    runs `loadwallet miner` (|| true) for both chains after createwallet.
+    Same root cause as Bug 6's stale-flag lesson: check the wallet, not memory.
 
 ## KAT token logo — DECIDED 2026-11-30 (DeWayn)
 
@@ -137,12 +192,47 @@ node test/app-smoke.mjs  # browser-bundle smoke test (needs nodes + bridge)
 
 ## What's stubbed / pending (honest list — nothing here is presented as done)
 
-- **Ord integration (Runes + inscriptions display)** — the Runes tab is an
-  honest stub: "ord index not connected". It waits on Step 3 (ord fork).
-  The bridge `/api/runes` returns `{connected: false, runes: []}` — never an
-  invented balance. **Runes-filter caveat (DESIGN.md §7.2, still open):**
-  BIP 158 basic filters exclude OP_RETURN, so Rune discovery must come from
-  the local ord index (or full-block fetch), never from basic filters.
+- **Ord integration (Runes + inscriptions display) — DONE 2026-11-30 ~21:30 EST.**
+  The Runes tab reads the live local ord index (Step 3 fork, KAT regtest,
+  http://127.0.0.1:18081, `--index-runes --index-addresses`). Bridge
+  `/api/runes` returns real balances + inscriptions, or `{connected: false}`
+  with a reason when ord is down — never an invented balance. KAT node must
+  run with `-txindex=1` (see Bug 12). **Runes-filter caveat (DESIGN.md §7.2,
+  still open):** BIP 158 basic filters exclude OP_RETURN, so Rune discovery
+  must come from the local ord index (or full-block fetch), never from basic
+  filters.
+- **Strict UTXO coin control — DONE 2026-11-30 ~21:30 EST (DeWayn's brief).**
+  Deterministic locking, no manual freeze list: the bridge asks ord which
+  outpoints hold an inscription or Rune (`/api/utxos` → `protected`,
+  `inscriptions`, `runes`, `protectedKnown`); `selectSpendableUtxos`
+  (smallest-first, deterministic) excludes them before selection; the signer
+  `buildSignedTx` refuses any protected input as a second line of defence;
+  a KAT send is BLOCKED (not spent blind) when the ord index is unreachable.
+  The only sanctioned way to move a protected UTXO is `buildRuneSplitTx`:
+  a Runestone edict (ord encoding, verified byte-for-byte + on regtest)
+  moves the Rune to the destination, fee from separate ordinary funds.
+  Verified: ordinary sends spent 0 protected UTXOs (integration regression,
+  asserted on-chain); split `2c3521f9…` moved 1000 KILLAH cleanly. The app's
+  send review shows the locked count; the Runes tab shows the lock note.
+  KNOWN GAP: BTC has no ord index on regtest, so BTC UTXOs carry
+  `protected: false, protectedKnown: false` and BTC sends are NOT gated —
+  a BTC Rune (e.g. BAW on mainnet) could not be seen. BTC protection needs
+  a BTC ord index — pending, same as the PSBT work below.
+- **PSBT support — PENDING FOLLOW-UP (DeWayn's brief, do not build yet).**
+  Full PSBT signing + validation, so the wallet can execute trustless
+  non-custodial marketplace swaps (the markets build needs this next). The
+  wallet must NOT claim PSBT support until it is built and tested. (Note:
+  v1 tried PSBT signing and abandoned it — `signInput` refused the tweaked
+  key for taproot key-path; see Bug 2. The PSBT work must solve that, not
+  assume it away.)
+- **Backup verification during onboarding — PENDING FOLLOW-UP (DeWayn's
+  brief, do not build yet).** v1 shows the 12 words once at creation; add a
+  step that makes the user confirm they saved them before the wallet is
+  usable.
+- **Argon2id + hardware-backed storage — LATER (mobile).** The brief names
+  Argon2id as a KDF option (v1 uses PBKDF2 600k — verified, see Security
+  checklist) and Keystore/Secure Enclave for key storage. Both belong to
+  the iOS/Android builds, not this web run.
 - **Mobile wrappers (iOS + Android)** — not started. The plan is the same
   code (web app + a native shell); nothing native exists yet.
 - **KAT SLIP-0044 coin type `314` is a PLACEHOLDER** (marked as such in
@@ -188,8 +278,34 @@ node test/app-smoke.mjs  # browser-bundle smoke test (needs nodes + bridge)
       node (it rejects bad signatures — proven during the parity bug).
 - [x] Send flow has a review screen (amount, fee, inputs/outputs, tx size)
       before broadcast; dust change and insufficient funds fail cleanly.
+- [x] Coin control (verified 2026-11-30 ~21:25 EST, DeWayn's brief):
+      inscription- and Rune-bearing UTXOs are locked deterministically from
+      the ord index — ordinary sends never spend them (integration regression
+      asserted on-chain: 0 protected UTXOs spent); the signer refuses a
+      protected input; a KAT send is blocked when the ord index is
+      unreachable rather than spending blind; the only sanctioned move is
+      `buildRuneSplitTx` with a Runestone edict (verified on regtest).
+      Known gap: BTC UTXOs are not protected (no BTC ord index on regtest).
+- [x] Security items from DeWayn's 2026-11-30 brief, verified in code this
+      run: CSPRNG BIP-39 generation (bip39 draws entropy from the platform
+      CSPRNG — `crypto.getRandomValues` in the browser bundle,
+      `crypto.randomBytes` in Node — never `Math.random`); AES-256-GCM seed
+      vault with PBKDF2-HMAC-SHA256 600,000 rounds (salt 16 B, iv 12 B);
+      no plaintext mnemonic/keys stored (localStorage holds only the
+      ciphertext blob; mnemonic + seed are in-memory only while unlocked);
+      sensitive values cleared on lock (`mnemonic = null; seed = null;
+      pendingSend = null`, password field cleared — `app.js` `lock()`).
+      Minor hardening note: the seed Buffer reference is dropped on lock
+      but the bytes are not explicitly zeroed (`fill(0)`) — GC reclaims it;
+      add explicit zeroing in the mobile build.
 - [x] No mainnet, no real funds, nothing published. Regtest only.
 - [ ] Third-party audit before mainnet — NOT DONE (required, see above).
 - [ ] Production backend (Neutrino light client in-app, per DESIGN.md §7.3)
       — NOT DONE; the bridge is dev-only and must never ship to users.
 - [ ] SLIP-0044 coin-type registration/decision — NOT DONE (see above).
+- [ ] PSBT support (signing + validation, for trustless marketplace swaps)
+      — NOT DONE; pending follow-up (see above). Do not claim it.
+- [ ] Backup verification during onboarding — NOT DONE; pending follow-up
+      (see above). v1 shows the 12 words once.
+- [ ] Argon2id KDF option + hardware-backed storage (Keystore/Secure
+      Enclave) — NOT DONE; later, mobile builds.
