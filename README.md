@@ -1,0 +1,26 @@
+# KAT Wallet
+
+A UniSat-style wallet for the RTBNXH ecosystem — non-custodial, open, and built for people's money.
+
+**Status:** In build — web wallet v1 first, then iOS and Android from the same code. Private regtest only; no real funds, no mainnet, nothing published.
+
+## Latest — newest first
+
+- **2026-11-30 — Repo created.** Wallet in build: plan, core key/address code, and regtest integration tests landing.
+- **2026-11-30 — Decisions locked:** non-custodial (keys never leave the user's device), KAT + Bitcoin, web first then iOS/Android.
+
+## What it is
+
+- **Non-custodial:** keys are generated and held on the user's own device/browser only. No server ever sees private keys or seed phrases. No custodial accounts.
+- **Chains:** KAT (Killah•Audio•Tools — DeWayn's own Bitcoin fork) + Bitcoin.
+- **Tiers:** Tier 1 light wallet (perks only, no money); Tier 2 contributor node (opt-in, off by default, 1,000 KAT watched bond, reward-eligible) — see `WALLET-PLAN.md`.
+- **Security standard:** no cracks, no leaks, no holes, no back doors. Code open for anyone to check; third-party audit before real money touches it.
+
+## Files
+
+- **`WALLET-PLAN.md`** — architecture, security model, milestones.
+- **`src/`** — core wallet code (keys, addresses, chain logic).
+- **`test/`** — unit + regtest integration tests.
+- **`tools/start-regtest.sh`** — starts the local regtest nodes used for testing.
+
+License: AGPLv3.
