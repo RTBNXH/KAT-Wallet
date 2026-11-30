@@ -99,7 +99,10 @@ async function main() {
   console.log('KAT receive[1] balance via bridge:', katBal1.confirmedSat / 1e8, 'KAT (expect before + 10 =', (katBefore1 + 10 * 1e8) / 1e8, ')');
   if (katBal1.confirmedSat !== katBefore1 + 10 * 1e8) throw new Error('KAT send did not confirm');
   const katHist = await bridge('/api/history', { chain: 'kat', address: katAddr0 });
-  console.log('KAT history entries for receive[0]:', katHist.transactions.length);
+  console.log('KAT history entries (wallet-wide):', katHist.transactions.length, JSON.stringify(katHist.transactions.map((t) => t.txid.slice(0, 8))));
+  // receive[0] got the 50 KAT funding AND sent 10 KAT — both must show.
+  if (katHist.transactions.length < 2) throw new Error('KAT history missing transactions');
+  if (!katHist.transactions.some((t) => t.txid === katTx.txid)) throw new Error('KAT history missing the wallet send');
 
   // ---- BTC: fund the wallet, then send from the wallet ----
   const btcBefore0 = (await bridge('/api/balance', { chain: 'btc', address: btcAddr0 })).confirmedSat;

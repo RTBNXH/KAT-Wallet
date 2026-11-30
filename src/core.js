@@ -70,6 +70,10 @@ export function deriveTaproot(seed, network, { account = 0, change = 0, index = 
   const { address, output } = bitcoin.payments.p2tr({ internalPubkey, network });
   return {
     path,
+    // 33-byte compressed key — its first byte (0x02/0x03) carries the Y
+    // parity BIP341 needs: lift_x uses the EVEN-Y point, so a key with odd
+    // Y must have its private key negated before the TapTweak is applied.
+    publicKey: Buffer.from(child.publicKey),
     privateKey: Buffer.from(child.privateKey), // internal key (untweaked)
     internalPubkey: Buffer.from(internalPubkey),
     address,
@@ -162,8 +166,14 @@ export function buildSignedTx({ network, seed, utxos, toAddress, amountSat, feeS
     // BIP341 key-path sighash (SIGHASH_DEFAULT = 0x00).
     const sighash = tx.hashForWitnessV1(i, prevOutScripts, values, 0x00);
     // Tweak the internal key: tweakedPriv = internalPriv + TapTweak(internalPub).
+    // Parity first: lift_x uses the EVEN-Y point, so when the BIP32 public
+    // key has odd Y (0x03 prefix) the private key is negated before tweaking
+    // — otherwise the signature is made by the wrong key and the node rejects
+    // it with "Invalid Schnorr signature".
+    let priv = key.privateKey;
+    if (key.publicKey[0] === 0x03) priv = ecc.privateNegate(priv);
     const tweak = bitcoin.crypto.taggedHash('TapTweak', key.internalPubkey);
-    const tweakedPriv = ecc.privateAdd(key.privateKey, tweak);
+    const tweakedPriv = ecc.privateAdd(priv, tweak);
     if (!tweakedPriv) throw new Error('Tweak produced an invalid private key');
     const auxRand = crypto.getRandomValues(new Uint8Array(32));
     const sig = ecc.signSchnorr(sighash, Buffer.from(tweakedPriv), auxRand);

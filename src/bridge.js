@@ -26,11 +26,15 @@ export const NODES = {
   },
 };
 
-function rpc(chain, method, params = []) {
+function rpc(chain, method, params = [], wallet = null) {
   const node = NODES[chain];
   if (!node) throw new Error('Unknown chain: ' + chain);
   const cookie = fs.readFileSync(`${node.datadir}/regtest/.cookie`, 'utf8').trim();
-  return fetch(`http://127.0.0.1:${node.rpcPort}/`, {
+  // Wallet RPCs (importdescriptors, listtransactions) must name the wallet
+  // in the URL path once more than one wallet is loaded — otherwise Core
+  // refuses with "Multiple wallets are loaded".
+  const path = wallet ? `/wallet/${encodeURIComponent(wallet)}` : '/';
+  return fetch(`http://127.0.0.1:${node.rpcPort}${path}`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -48,7 +52,6 @@ const toSats = (coins) => Math.round(coins * 1e8);
 
 // Watch-only wallet for history (created once per chain, on demand).
 const watchReady = new Set();
-const imported = new Set();
 async function ensureWatchWallet(chain) {
   if (watchReady.has(chain)) return;
   try {
@@ -61,11 +64,44 @@ async function ensureWatchWallet(chain) {
 }
 
 async function importAddress(chain, address) {
-  const key = chain + ':' + address;
-  if (imported.has(key)) return;
+  await importAddresses(chain, [address]);
+}
+
+// Import any not-yet-watched addresses in ONE importdescriptors call (one
+// rescan), then wait for the rescan to finish. The bridge process outlives
+// chain resets (fresh datadirs wipe the watch wallet), so an in-memory
+// "already imported" flag would go stale — the wallet itself is checked.
+async function importAddresses(chain, addresses) {
   await ensureWatchWallet(chain);
-  await rpc(chain, 'importdescriptors', [[{ desc: `addr(${address})`, timestamp: 0 }]]);
-  imported.add(key);
+  const list = await rpc(chain, 'listdescriptors', [], 'watch');
+  const have = new Set((list.descriptors || []).map((d) => d.desc));
+  const missing = addresses.filter((a) => ![...have].some((d) => d.includes(`addr(${a})`)));
+  if (missing.length) {
+    // importdescriptors requires the descriptor checksum — compute it with
+    // getdescriptorinfo first. NOTE: importdescriptors returns per-descriptor
+    // {success:false} entries WITHOUT a top-level JSON-RPC error, so the
+    // result MUST be checked explicitly (a bare addr() without checksum
+    // fails with "Missing checksum" and silently imports nothing).
+    const descs = [];
+    for (const a of missing) {
+      const info = await rpc(chain, 'getdescriptorinfo', [`addr(${a})`]);
+      descs.push({ desc: info.descriptor, timestamp: 0 });
+    }
+    const res = await rpc(chain, 'importdescriptors', [descs], 'watch');
+    for (const r of res) {
+      if (!r.success) throw new Error(`${chain} importdescriptors failed: ${r.error?.message || 'unknown'}`);
+    }
+  }
+  // importdescriptors with timestamp 0 triggers a rescan from genesis.
+  // listtransactions only sees the imported txs AFTER the rescan finishes,
+  // so wait for it (getwalletinfo.scanning goes false) before returning.
+  const deadline = Date.now() + 120_000;
+  for (;;) {
+    const info = await rpc(chain, 'getwalletinfo', [], 'watch');
+    if (!info.scanning) return;
+    if (Date.now() > deadline) throw new Error(`${chain} watch-wallet rescan timed out`);
+    await new Promise((r) => setTimeout(r, 500));
+  }
 }
 
 const routes = {
@@ -104,12 +140,19 @@ const routes = {
     return { chain, txid };
   },
 
-  '/api/history': async ({ chain, address }) => {
-    await importAddress(chain, address);
-    const txs = await rpc(chain, 'listtransactions', ['*', 20, 0, true]);
-    // listtransactions is wallet-wide; filter to txs involving this address.
-    const mine = txs.filter((t) => t.address === address);
-    return { chain, address, transactions: mine.map((t) => ({ txid: t.txid, amountSat: toSats(t.amount), confirmations: t.confirmations, category: t.category, time: t.time })) };
+  '/api/history': async ({ chain, address, addresses }) => {
+    // Accepts one address or an array (the app passes all scanned addresses
+    // so sends FROM change/receive[1+] show up too — a single-address watch
+    // would miss them). Imports all of them in one call, one rescan.
+    const list = addresses && addresses.length ? addresses : [address];
+    await importAddresses(chain, list);
+    const txs = await rpc(chain, 'listtransactions', ['*', 50, 0, true], 'watch');
+    // Wallet-wide history (a wallet UI shows the whole wallet, not one
+    // address): listtransactions entries for a send carry the DESTINATION
+    // address, so filtering by `address` here would drop sends FROM it.
+    // The app filters for display; the bridge returns everything the watch
+    // wallet knows about.
+    return { chain, address, transactions: txs.map((t) => ({ txid: t.txid, address: t.address, amountSat: toSats(t.amount), confirmations: t.confirmations, category: t.category, time: t.time })) };
   },
 
   '/api/runes': async ({ chain }) => {

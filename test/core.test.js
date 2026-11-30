@@ -3,6 +3,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as bip39 from 'bip39';
+import * as ecc from 'tiny-secp256k1';
+import * as bitcoin from 'bitcoinjs-lib';
+bitcoin.initEccLib(ecc);
 import {
   NETWORKS, generateMnemonic, validateMnemonic, mnemonicToSeed,
   deriveTaproot, getReceiveAddress, isValidAddress,
@@ -80,6 +83,27 @@ test('PSBT build: insufficient funds fails cleanly; dust change fails cleanly', 
   assert.throws(() => buildSignedTx({ network: NETWORKS.btcRegtest, seed, utxos, toAddress: dest, amountSat: 900, feeSat: 200 }), /Insufficient funds/);
   assert.throws(() => buildSignedTx({ network: NETWORKS.btcRegtest, seed, utxos, toAddress: dest, amountSat: 500, feeSat: 100 }), /dust/);
   assert.throws(() => buildSignedTx({ network: NETWORKS.btcRegtest, seed, utxos, toAddress: 'bc1qinvalid', amountSat: 100, feeSat: 100 }), /Invalid destination/);
+});
+
+test('Taproot tweak parity: parity-adjusted tweaked key matches the P2TR output key', () => {
+  // Regression test for the "Invalid Schnorr signature" bug: BIP341's
+  // internal key is lift_x(x) — the EVEN-Y point. When the BIP32 public key
+  // has odd Y (0x03 prefix, as the test mnemonic's index-0 key does), the
+  // private key must be negated before the TapTweak is added, or the
+  // signature is made by the wrong key. The tweaked key's x-only pubkey
+  // must equal the P2TR output key for indices 0..4 on both chains.
+  const seed = mnemonicToSeed(TEST_MNEMONIC);
+  for (const net of [NETWORKS.katRegtest, NETWORKS.btcRegtest]) {
+    for (let i = 0; i < 5; i++) {
+      const key = deriveTaproot(seed, net, { account: 0, change: 0, index: i });
+      let priv = key.privateKey;
+      if (key.publicKey[0] === 0x03) priv = ecc.privateNegate(priv);
+      const tweak = bitcoin.crypto.taggedHash('TapTweak', key.internalPubkey);
+      const tweakedPriv = ecc.privateAdd(priv, tweak);
+      const tweakedPub = ecc.pointFromScalar(tweakedPriv, true);
+      assert.equal(Buffer.from(tweakedPub).subarray(1).toString('hex'), Buffer.from(key.output).subarray(2).toString('hex'));
+    }
+  }
 });
 
 test('decodeTx parses a known transaction', () => {

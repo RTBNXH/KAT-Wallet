@@ -6,6 +6,7 @@ A UniSat-style wallet for the RTBNXH ecosystem — non-custodial, open, and buil
 
 ## Latest — newest first
 
+- **2026-11-30 — Web wallet v1 done (regtest):** create/restore (12 words), KAT + BTC balances, send/receive, history, Runes tab (stub — ord wiring next), contributor toggle (off, not built yet), KAT emblem throughout. Unit tests 9/9, integration + UI smoke tests passed on regtest. No audit yet; DeWayn's phone playthrough owed.
 - **2026-11-30 — Repo created.** Wallet in build: plan, core key/address code, and regtest integration tests landing.
 - **2026-11-30 — Decisions locked:** non-custodial (keys never leave the user's device), KAT + Bitcoin, web first then iOS/Android.
 

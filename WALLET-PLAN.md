@@ -251,3 +251,9 @@ Taproot addresses are bech32m (witness v1) on both chains.
     now matches (`bcrt`), verified by the node accepting a derived `bcrt1p`
     address. The earlier `krt1p` derivation failed node validation — that was
     the stale-HRP symptom, fixed by the flip, not a bug in the wallet.
+
+## Build evidence
+v1 built 2026-11-30 — see `WALLET-NOTES.md` for what was built, full test
+evidence (unit 9/9, integration passed, browser-bundle smoke passed with
+real regtest txids), bugs found and fixed, and the honest stubbed/pending
+list (ord integration, mobile wrappers, audit, SLIP-0044 coin type).
