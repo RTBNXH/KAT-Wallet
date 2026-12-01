@@ -8,8 +8,10 @@ import * as bitcoin from 'bitcoinjs-lib';
 bitcoin.initEccLib(ecc);
 import {
   NETWORKS, generateMnemonic, validateMnemonic, mnemonicToSeed,
-  deriveTaproot, getReceiveAddress, isValidAddress,
+  deriveTaproot, getReceiveAddress, getChangeAddress, isValidAddress,
   encryptSeed, decryptSeed, buildSignedTx, decodeTx,
+  verifyTxAgainstIntent, estimateTxVsize, estimateFeeSat,
+  checkProtectionGate, findUsedAddresses, GAP_LIMIT,
   selectSpendableUtxos, outpointKey, encodeVarint,
   encipherRunestoneTransfer, buildRuneSplitTx,
 } from '../src/core.js';
@@ -184,4 +186,118 @@ test('coin control: buildRuneSplitTx moves the rune intact, fee from cardinal fu
   const inscribed = { ...runeUtxo, inscriptions: ['deadbeef'.repeat(8) + 'i0'] };
   assert.throws(() => buildRuneSplitTx({ network: NETWORKS.katRegtest, seed, runeUtxo: inscribed, feeUtxo, toAddress: dest, feeSat: 1000, runeId: '118:1', runeAmount: '1000', protectedOutpoints: locked }), /also holds an inscription/);
   assert.throws(() => buildRuneSplitTx({ network: NETWORKS.katRegtest, seed, runeUtxo, feeUtxo: runeUtxo, toAddress: dest, feeSat: 1000, runeId: '118:1', runeAmount: '1000', protectedOutpoints: locked }), /different outpoints/);
+});
+
+// --- RTW-02: transaction verification -------------------------------------
+test('RTW-02: decodeTx returns per-output addresses/values and the real fee', () => {
+  const seed = mnemonicToSeed(TEST_MNEMONIC);
+  const dest = getReceiveAddress(seed, NETWORKS.btcRegtest, 5);
+  const changeAddr = getChangeAddress(seed, NETWORKS.btcRegtest, 0);
+  const utxo = { txid: 'ee'.repeat(32), vout: 0, value: 500000, derivation: { account: 0, change: 0, index: 0 } };
+  const hex = buildSignedTx({ network: NETWORKS.btcRegtest, seed, utxos: [utxo], toAddress: dest, amountSat: 100000, feeSat: 1000, changeIndex: 0 });
+  const decoded = decodeTx(hex, { network: NETWORKS.btcRegtest, inputValues: [utxo.value], changeAddress: changeAddr });
+  assert.equal(decoded.inputs, 1);
+  assert.equal(decoded.outputs, 2);
+  assert.equal(decoded.outputsDetail[0].address, dest);
+  assert.equal(decoded.outputsDetail[0].valueSat, 100000);
+  assert.equal(decoded.outputsDetail[1].address, changeAddr);
+  assert.equal(decoded.outputsDetail[1].valueSat, 399000);
+  assert.equal(decoded.changeIndex, 1);
+  assert.equal(decoded.changeSat, 399000);
+  assert.equal(decoded.feeSat, 1000); // 500000 in − 499000 out
+  assert.equal(decoded.outputTotalSat, 499000);
+});
+
+test('RTW-02: verifyTxAgainstIntent accepts a matching tx and rejects tampering', () => {
+  const seed = mnemonicToSeed(TEST_MNEMONIC);
+  const dest = getReceiveAddress(seed, NETWORKS.btcRegtest, 5);
+  const changeAddr = getChangeAddress(seed, NETWORKS.btcRegtest, 0);
+  const utxo = { txid: 'ee'.repeat(32), vout: 0, value: 500000, derivation: { account: 0, change: 0, index: 0 } };
+  const hex = buildSignedTx({ network: NETWORKS.btcRegtest, seed, utxos: [utxo], toAddress: dest, amountSat: 100000, feeSat: 1000, changeIndex: 0 });
+  const intent = { network: NETWORKS.btcRegtest, toAddress: dest, amountSat: 100000, feeSat: 1000, changeAddress: changeAddr, inputValues: [utxo.value] };
+  assert.equal(verifyTxAgainstIntent(hex, intent).txid, decodeTx(hex).txid);
+  // Wrong amount in the intent: the signed tx pays 100000, not 99999.
+  assert.throws(() => verifyTxAgainstIntent(hex, { ...intent, amountSat: 99999 }), /does not match the approved intent/);
+  // Wrong fee: the signed tx pays 1000, not 2000.
+  assert.throws(() => verifyTxAgainstIntent(hex, { ...intent, feeSat: 2000 }), /actual fee is 1000/);
+  // Wrong destination: the signed tx pays dest, not another address.
+  const other = getReceiveAddress(seed, NETWORKS.btcRegtest, 6);
+  assert.throws(() => verifyTxAgainstIntent(hex, { ...intent, toAddress: other }), /does not match the approved intent/);
+  // Wrong change address: no output pays it.
+  const otherChange = getChangeAddress(seed, NETWORKS.btcRegtest, 9);
+  assert.throws(() => verifyTxAgainstIntent(hex, { ...intent, changeAddress: otherChange }), /no output pays the expected change address/);
+  // No input values: the fee cannot be computed, so verification must fail.
+  assert.throws(() => verifyTxAgainstIntent(hex, { ...intent, inputValues: null }), /cannot compute the actual fee/);
+  // A differently-built tx (different amount) fails against the same intent.
+  const hex2 = buildSignedTx({ network: NETWORKS.btcRegtest, seed, utxos: [utxo], toAddress: dest, amountSat: 50000, feeSat: 1000, changeIndex: 0 });
+  assert.throws(() => verifyTxAgainstIntent(hex2, intent), /destination output is 50000/);
+});
+
+// --- RTW-03: BTC fail-closed protection -----------------------------------
+test('RTW-03: protection gate blocks sends while asset status is unverified (both chains)', () => {
+  assert.throws(() => checkProtectionGate('btc', false, 'no ord index for this chain on regtest'), /BTC.*Send blocked/);
+  assert.throws(() => checkProtectionGate('kat', false, 'ord index unreachable'), /KAT.*Send blocked/);
+  assert.doesNotThrow(() => checkProtectionGate('btc', true));
+  assert.doesNotThrow(() => checkProtectionGate('kat', true));
+});
+
+test('RTW-03: an unknown-status UTXO is never selected as spendable', () => {
+  const mk = (n, v, extra = {}) => ({ txid: String(n).repeat(64).slice(0, 64), vout: 0, value: v, derivation: { account: 0, change: 0, index: 0 }, ...extra });
+  const unknown = mk('a', 500000000, { protectionUnknown: true }); // BTC, status unverified
+  const plain = mk('b', 200000000);
+  // Unknown-status funds alone cannot cover the send — refused, never spent.
+  assert.throws(() => selectSpendableUtxos([unknown], 100000000, 1000), /Insufficient spendable funds/);
+  // Mixed: only the known-clean UTXO is picked.
+  const picked = selectSpendableUtxos([unknown, plain], 100000000, 1000);
+  assert.deepEqual(picked.map((u) => u.txid), [plain.txid]);
+});
+
+// --- RTW-05: gap-limit discovery ------------------------------------------
+test('RTW-05: gap-limit discovery finds funds at a high index and stops after 20 empty', async () => {
+  const funded = new Set([0, 7, 23]); // receive index 23 is past the old fixed scan of 5
+  const calls = [];
+  const res = await findUsedAddresses({
+    deriveAddress: ({ change, index }) => `addr-${change}-${index}`,
+    checkBalance: async (addr) => {
+      calls.push(addr);
+      const [, ch, idx] = addr.split('-').map(Number);
+      return ch === 0 && funded.has(idx) ? 1000 : 0;
+    },
+  });
+  assert.equal(res.lastReceiveIndex, 23);
+  assert.equal(res.lastChangeIndex, -1);
+  assert.ok(res.entries.some((e) => e.address === 'addr-0-23' && e.balanceSat === 1000));
+  // Receive scanned 0..43 (23 + 20 gap), change scanned 0..19 (20 gap) = 64 lookups.
+  assert.equal(calls.length, 44 + 20);
+  assert.equal(GAP_LIMIT, 20);
+});
+
+test('RTW-05: discovery throws instead of treating a failed lookup as empty', async () => {
+  await assert.rejects(() => findUsedAddresses({
+    deriveAddress: ({ change, index }) => `addr-${change}-${index}`,
+    checkBalance: async () => { throw new Error('node down'); },
+  }), /node down/);
+});
+
+// --- RTW-07: fee scales with size; change rotates -------------------------
+test('RTW-07: fee scales with transaction size', () => {
+  const oneInTwoOut = estimateFeeSat({ inputs: 1, outputs: 2, feeRateSatVb: 2 });
+  const threeInTwoOut = estimateFeeSat({ inputs: 3, outputs: 2, feeRateSatVb: 2 });
+  assert.ok(threeInTwoOut > oneInTwoOut, `${threeInTwoOut} should exceed ${oneInTwoOut}`);
+  assert.equal(estimateTxVsize({ inputs: 1, outputs: 2 }), 11 + 58 + 2 * 43);
+  assert.ok(estimateFeeSat({ inputs: 1, outputs: 2, feeRateSatVb: 0 }) >= estimateTxVsize({ inputs: 1, outputs: 2 })); // rate floored at 1 sat/vB
+  assert.ok(estimateFeeSat({ inputs: 1, outputs: 2, feeRateSatVb: 10 }) > estimateFeeSat({ inputs: 1, outputs: 2, feeRateSatVb: 2 }));
+});
+
+test('RTW-07: change goes to a fresh index per send', () => {
+  const seed = mnemonicToSeed(TEST_MNEMONIC);
+  const dest = getReceiveAddress(seed, NETWORKS.btcRegtest, 5);
+  const utxo = { txid: 'ff'.repeat(32), vout: 0, value: 500000, derivation: { account: 0, change: 0, index: 0 } };
+  const hex0 = buildSignedTx({ network: NETWORKS.btcRegtest, seed, utxos: [utxo], toAddress: dest, amountSat: 100000, feeSat: 1000, changeIndex: 0 });
+  const hex1 = buildSignedTx({ network: NETWORKS.btcRegtest, seed, utxos: [utxo], toAddress: dest, amountSat: 100000, feeSat: 1000, changeIndex: 1 });
+  const chg0 = decodeTx(hex0, { network: NETWORKS.btcRegtest }).outputsDetail[1].address;
+  const chg1 = decodeTx(hex1, { network: NETWORKS.btcRegtest }).outputsDetail[1].address;
+  assert.equal(chg0, getChangeAddress(seed, NETWORKS.btcRegtest, 0));
+  assert.equal(chg1, getChangeAddress(seed, NETWORKS.btcRegtest, 1));
+  assert.notEqual(chg0, chg1);
 });

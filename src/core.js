@@ -142,7 +142,7 @@ export async function decryptSeed(blobJson, password) {
 // the bridge (scantxoutset): [{ txid, vout, value (satoshis), derivation }]
 // `derivation` is { account, change, index } for the input key. Returns the
 // signed raw transaction hex — the ONLY thing ever sent to the bridge.
-export function buildSignedTx({ network, seed, utxos, toAddress, amountSat, feeSat, protectedOutpoints = [], allowProtectedOutpoints = [], runestone = null }) {
+export function buildSignedTx({ network, seed, utxos, toAddress, amountSat, feeSat, protectedOutpoints = [], allowProtectedOutpoints = [], runestone = null, changeIndex = 0 }) {
   if (!isValidAddress(toAddress, network)) throw new Error('Invalid destination address for ' + network.bech32);
   const total = utxos.reduce((s, u) => s + u.value, 0);
   const changeSat = total - amountSat - feeSat;
@@ -167,7 +167,10 @@ export function buildSignedTx({ network, seed, utxos, toAddress, amountSat, feeS
   tx.addOutput(bitcoin.address.toOutputScript(toAddress, network), BigInt(amountSat));
   if (runestone) tx.addOutput(runestone, 0n); // OP_RETURN runestone: output 1, value 0
   if (changeSat > 0) {
-    const changeKey = deriveTaproot(seed, network, { account: 0, change: 1, index: 0 });
+    // RTW-07: change rotates — the caller passes the next unused change
+    // index (tracked + persisted by the app, RTW-05). Default 0 preserves
+    // the old behaviour for callers that manage no state (tests, harness).
+    const changeKey = deriveTaproot(seed, network, { account: 0, change: 1, index: changeIndex });
     tx.addOutput(changeKey.output, BigInt(changeSat));
   }
 
@@ -177,26 +180,104 @@ export function buildSignedTx({ network, seed, utxos, toAddress, amountSat, feeS
     const key = keys[i];
     // BIP341 key-path sighash (SIGHASH_DEFAULT = 0x00).
     const sighash = tx.hashForWitnessV1(i, prevOutScripts, values, 0x00);
-    // Tweak the internal key: tweakedPriv = internalPriv + TapTweak(internalPub).
-    // Parity first: lift_x uses the EVEN-Y point, so when the BIP32 public
-    // key has odd Y (0x03 prefix) the private key is negated before tweaking
-    // — otherwise the signature is made by the wrong key and the node rejects
-    // it with "Invalid Schnorr signature".
-    let priv = key.privateKey;
-    if (key.publicKey[0] === 0x03) priv = ecc.privateNegate(priv);
-    const tweak = bitcoin.crypto.taggedHash('TapTweak', key.internalPubkey);
-    const tweakedPriv = ecc.privateAdd(priv, tweak);
-    if (!tweakedPriv) throw new Error('Tweak produced an invalid private key');
-    const auxRand = crypto.getRandomValues(new Uint8Array(32));
-    const sig = ecc.signSchnorr(sighash, Buffer.from(tweakedPriv), auxRand);
+    // Sign with the parity-adjusted TWEAKED keypair (shared helper —
+    // the same key the PSBT path signs with). See tweakedKeypair().
+    const signer = tweakedKeypair(key);
+    const sig = signer.signSchnorr(sighash);
     tx.setWitness(i, [Buffer.from(sig)]); // 64 bytes, no sighash byte for DEFAULT
   });
   return tx.toHex();
 }
 
-export function decodeTx(hex) {
+// RTW-02: decode the ACTUAL signed transaction — every output, with its
+// address (null for OP_RETURN / unparsable scripts), value, and script.
+// `opts.inputValues` (satoshis per input, in order — the caller knows them
+// from the selected UTXOs; a raw hex alone cannot) lets the fee be computed
+// as sum(inputs) − sum(outputs). `opts.network` enables address decoding;
+// without it, addresses are null and scriptHex is the only identifier.
+// `opts.changeAddress` (when the caller knows it) flags the change output.
+export function decodeTx(hex, opts = {}) {
   const tx = bitcoin.Transaction.fromHex(hex);
-  return { txid: tx.getId(), hex, inputs: tx.ins.length, outputs: tx.outs.length };
+  const network = opts.network || null;
+  const outputs = tx.outs.map((o) => {
+    let address = null;
+    if (network) {
+      try { address = bitcoin.address.fromOutputScript(o.script, network); } catch { address = null; }
+    }
+    return {
+      address,
+      valueSat: Number(o.value),
+      scriptHex: Buffer.from(o.script).toString('hex'),
+      isOpReturn: o.script.length > 0 && o.script[0] === 0x6a,
+    };
+  });
+  const outputTotalSat = outputs.reduce((s, o) => s + o.valueSat, 0);
+  let feeSat = null;
+  if (Array.isArray(opts.inputValues) && opts.inputValues.length === tx.ins.length) {
+    feeSat = opts.inputValues.reduce((s, v) => s + Number(v), 0) - outputTotalSat;
+  }
+  // Change output: the non-destination, non-OP_RETURN output. When the
+  // caller supplies the expected change address, match on it exactly.
+  let changeIndex = -1;
+  if (opts.changeAddress) {
+    changeIndex = outputs.findIndex((o) => o.address === opts.changeAddress);
+  } else {
+    const nonDest = outputs
+      .map((o, i) => ({ o, i }))
+      .filter(({ o }) => !o.isOpReturn && o.address !== opts.destinationAddress);
+    if (nonDest.length === 1) changeIndex = nonDest[0].i;
+  }
+  return {
+    txid: tx.getId(), hex, inputs: tx.ins.length, outputs: tx.outs.length,
+    outputsDetail: outputs, outputTotalSat, feeSat, changeIndex,
+    changeAddress: changeIndex >= 0 ? outputs[changeIndex].address : null,
+    changeSat: changeIndex >= 0 ? outputs[changeIndex].valueSat : 0,
+  };
+}
+
+// RTW-02: compare a signed transaction against the approved intent and
+// reject (throw) on ANY mismatch. The app must call this at review time
+// and refuse to broadcast when it throws — the review screen renders the
+// decoded outputs, never just the form fields. `inputValues` are the
+// selected UTXOs' values, in input order.
+export function verifyTxAgainstIntent(hex, { network, toAddress, amountSat, feeSat, changeAddress = null, inputValues = null }) {
+  const decoded = decodeTx(hex, { network, inputValues, changeAddress, destinationAddress: toAddress });
+  const errors = [];
+  const destOutputs = decoded.outputsDetail.filter((o) => o.address === toAddress);
+  if (destOutputs.length !== 1) {
+    errors.push(`expected exactly 1 output to ${toAddress}, found ${destOutputs.length}`);
+  } else if (destOutputs[0].valueSat !== amountSat) {
+    errors.push(`destination output is ${destOutputs[0].valueSat} sats, intent was ${amountSat} sats`);
+  }
+  if (decoded.feeSat === null) {
+    errors.push('cannot compute the actual fee — input values were not supplied');
+  } else if (decoded.feeSat !== feeSat) {
+    errors.push(`actual fee is ${decoded.feeSat} sats, intent was ${feeSat} sats`);
+  }
+  if (changeAddress) {
+    if (decoded.changeIndex < 0) errors.push(`no output pays the expected change address ${changeAddress}`);
+  } else if (decoded.outputsDetail.some((o) => !o.isOpReturn && o.address !== toAddress && decoded.changeIndex < 0)) {
+    errors.push('unexpected extra output that is neither the destination nor change');
+  }
+  if (decoded.feeSat !== null && decoded.feeSat < 0) errors.push(`negative fee ${decoded.feeSat} — outputs exceed inputs`);
+  if (errors.length) {
+    throw new Error('Signed transaction does not match the approved intent: ' + errors.join('; '));
+  }
+  return decoded;
+}
+
+// RTW-07: size-based fee estimation. P2TR (Taproot key-path) vsize
+// estimates — input ~57.5 vB, output ~43 vB, tx overhead ~10.5 vB
+// (rounded up: 58 / 43 / 11). Conservative on purpose: overestimating the
+// fee slightly beats an underpaid, stuck transaction.
+export function estimateTxVsize({ inputs, outputs, runestoneBytes = 0 }) {
+  const base = 11 + inputs * 58 + outputs * 43;
+  return base + (runestoneBytes > 0 ? runestoneBytes + 2 : 0);
+}
+
+export function estimateFeeSat({ inputs, outputs, feeRateSatVb, runestoneBytes = 0 }) {
+  const rate = Math.max(1, Math.ceil(feeRateSatVb));
+  return Math.ceil(estimateTxVsize({ inputs, outputs, runestoneBytes }) * rate);
 }
 
 // ------------------------------------------------- coin control (DeWayn's brief)
@@ -209,20 +290,37 @@ export function decodeTx(hex) {
 // move a protected UTXO is buildRuneSplitTx below, which carries a Runestone.
 export function outpointKey(txid, vout) { return `${txid}:${vout}`; }
 
+// RTW-03: fail-closed gate for BOTH chains. A send may proceed only when
+// the bridge verified asset status (protectedKnown === true). Unknown
+// status is never treated as safe — the caller blocks, it does not warn
+// and continue. Throws on unknown; returns nothing on success.
+export function checkProtectionGate(chain, protectedKnown, protectedReason = '') {
+  if (!protectedKnown) {
+    throw new Error(
+      `Cannot verify which ${chain.toUpperCase()} UTXOs hold Runes or inscriptions`
+      + (protectedReason ? ` — ${protectedReason}` : '')
+      + '. Send blocked to protect them.',
+    );
+  }
+}
+
 // Deterministic smallest-first selection over SPENDABLE utxos only.
 // Protected outpoints are excluded before selection, never during it.
-// Throws when the spendable balance cannot cover amount + fee — the caller
-// must not fall back to protected funds.
+// RTW-03: a UTXO whose protection status is UNKNOWN
+// (u.protectionUnknown === true) is excluded exactly like a protected one —
+// unknown is never selected as spendable. Throws when the spendable
+// balance cannot cover amount + fee — the caller must not fall back to
+// protected funds.
 export function selectSpendableUtxos(utxos, amountSat, feeSat, protectedOutpoints = []) {
   const locked = new Set((protectedOutpoints instanceof Set ? [...protectedOutpoints] : protectedOutpoints || []).map((k) => String(k)));
-  const spendable = utxos.filter((u) => !locked.has(outpointKey(u.txid, u.vout)));
+  const spendable = utxos.filter((u) => !locked.has(outpointKey(u.txid, u.vout)) && !u.protectionUnknown);
   spendable.sort((a, b) => a.value - b.value || (a.txid < b.txid ? -1 : a.txid > b.txid ? 1 : a.vout - b.vout));
   const need = amountSat + feeSat;
   const picked = [];
   let total = 0;
   for (const u of spendable) { picked.push(u); total += u.value; if (total >= need) break; }
   if (total < need) {
-    throw new Error(`Insufficient spendable funds: have ${total}, need ${need} (${utxos.length - spendable.length} protected UTXO(s) excluded — they hold an inscription or Rune)`);
+    throw new Error(`Insufficient spendable funds: have ${total}, need ${need} (${utxos.length - spendable.length} protected or unknown-status UTXO(s) excluded — they hold an inscription or Rune, or their status could not be verified)`);
   }
   return picked;
 }
@@ -267,7 +365,7 @@ export function encipherRunestoneTransfer({ runeId, amount, output }) {
 // rune UTXO's sat value (the postage); the fee UTXO's remainder is change.
 // Refuses: an inscription on the same UTXO (move it with ord, not this
 // helper), a protected fee UTXO, or a non-positive rune amount.
-export function buildRuneSplitTx({ network, seed, runeUtxo, feeUtxo, toAddress, feeSat, runeId, runeAmount, protectedOutpoints = [] }) {
+export function buildRuneSplitTx({ network, seed, runeUtxo, feeUtxo, toAddress, feeSat, runeId, runeAmount, protectedOutpoints = [], changeIndex = 0 }) {
   if (!isValidAddress(toAddress, network)) throw new Error('Invalid destination address for ' + network.bech32);
   if (outpointKey(runeUtxo.txid, runeUtxo.vout) === outpointKey(feeUtxo.txid, feeUtxo.vout)) {
     throw new Error('Rune UTXO and fee UTXO must be different outpoints');
@@ -285,8 +383,294 @@ export function buildRuneSplitTx({ network, seed, runeUtxo, feeUtxo, toAddress, 
     network, seed,
     utxos: [runeUtxo, feeUtxo],
     toAddress, amountSat: runeUtxo.value, feeSat,
-    runestone,
+    runestone, changeIndex,
     protectedOutpoints,
     allowProtectedOutpoints: [outpointKey(runeUtxo.txid, runeUtxo.vout)],
   });
+}
+
+// ------------------------------------------------------------- PSBT (BIP174)
+// Full PSBT support: build (unsigned), sign (Taproot key-path), validate,
+// finalize. This is what the markets build needs for trustless,
+// non-custodial swaps: a PSBT carries the unsigned transaction + the
+// per-input witness data, so a counterparty can inspect it, add their own
+// input or signature, and only a fully-signed, validated PSBT finalizes
+// into a broadcastable transaction. A PSBT never contains a private key —
+// only public keys, scripts, and signatures — so passing one to the bridge
+// or a counterparty leaks nothing spendable.
+//
+// Root cause of the v1 PSBT failure (Bug 2): bitcoinjs-lib's signInput
+// for P2TR key-path only signs when the signer's x-only public key EQUALS
+// the P2TR output key — the TWEAKED key. v1 passed the internal (untweaked)
+// keypair, so signInput threw "Can not sign for input". The fix, here:
+// sign with the parity-adjusted TWEAKED keypair (tweakedKeypair, below),
+// the same tweak logic buildSignedTx uses. Verified by the node: a PSBT
+// signed this way finalizes to a transaction the regtest node accepts.
+
+// Shared Taproot tweak: internal key -> the keypair that actually signs a
+// key-path spend. BIP341's internal key is lift_x(x), the EVEN-Y point, so
+// when the BIP32 public key has odd Y (0x03 prefix) the private key is
+// negated before the TapTweak is added — otherwise the signature is made
+// by the wrong key and the node rejects it ("Invalid Schnorr signature").
+// Returns the shape bitcoinjs-lib's Psbt.signInput needs: a 33-byte
+// compressed publicKey (whose x-only form IS the P2TR output key) and a
+// signSchnorr(hash) that signs with the tweaked private key.
+export function tweakedKeypair(key) {
+  let priv = key.privateKey;
+  if (key.publicKey[0] === 0x03) priv = ecc.privateNegate(priv);
+  const tweak = bitcoin.crypto.taggedHash('TapTweak', key.internalPubkey);
+  const tweakedPriv = ecc.privateAdd(priv, tweak);
+  if (!tweakedPriv) throw new Error('Tweak produced an invalid private key');
+  const tweakedPub = ecc.pointFromScalar(tweakedPriv, true);
+  const tweakedPrivBuf = Buffer.from(tweakedPriv);
+  return {
+    publicKey: Buffer.from(tweakedPub),
+    privateKey: tweakedPrivBuf,
+    signSchnorr: (hash) => {
+      const auxRand = crypto.getRandomValues(new Uint8Array(32));
+      return Buffer.from(ecc.signSchnorr(hash, tweakedPrivBuf, auxRand));
+    },
+  };
+}
+
+// Accept a Psbt instance, a base64 PSBT, or a hex PSBT — always returns an
+// instance. Hex is detected by charset (a base64 PSBT contains characters
+// outside [0-9a-fA-F] or has '=' padding / a length that is not even hex).
+export function coercePsbt(psbt, network) {
+  if (psbt instanceof bitcoin.Psbt) return psbt;
+  if (typeof psbt !== 'string' || !psbt) throw new Error('PSBT must be a Psbt instance, base64, or hex string');
+  const looksHex = /^[0-9a-fA-F]+$/.test(psbt) && psbt.length % 2 === 0;
+  return looksHex ? bitcoin.Psbt.fromHex(psbt, { network }) : bitcoin.Psbt.fromBase64(psbt, { network });
+}
+
+function psbtLockedSets(protectedOutpoints, allowProtectedOutpoints) {
+  const locked = new Set((protectedOutpoints instanceof Set ? [...protectedOutpoints] : protectedOutpoints || []).map((k) => String(k)));
+  const allowed = new Set((allowProtectedOutpoints instanceof Set ? [...allowProtectedOutpoints] : allowProtectedOutpoints || []).map((k) => String(k)));
+  return { locked, allowed };
+}
+
+// Build an UNSIGNED PSBT for an ordinary send. Same guards and same
+// interface as buildSignedTx (same UTXO shape, same change/dust/protected
+// rules) so the app can swap one call for the other — but NO signing
+// happens here: the returned PSBT can be inspected, passed to a
+// counterparty, or signed later with signPsbt. Each input carries
+// witnessUtxo (script + value), tapInternalKey (the x-only internal key),
+// and tapBip32Derivation (master fingerprint + path) so any signer can
+// tell which key an input belongs to. Returns { psbt, base64, hex,
+// feeSat, inputTotalSat, outputTotalSat, changeAddress }.
+export function buildPsbt({ network, seed, utxos, toAddress, amountSat, feeSat, changeIndex = 0, runestone = null, protectedOutpoints = [], allowProtectedOutpoints = [] }) {
+  if (!isValidAddress(toAddress, network)) throw new Error('Invalid destination address for ' + network.bech32);
+  const total = utxos.reduce((s, u) => s + u.value, 0);
+  const changeSat = total - amountSat - feeSat;
+  if (changeSat < 0) throw new Error(`Insufficient funds: have ${total}, need ${amountSat + feeSat}`);
+  if (changeSat > 0 && changeSat < 546) throw new Error('Change would be dust — raise the amount or fee');
+  const { locked, allowed } = psbtLockedSets(protectedOutpoints, allowProtectedOutpoints);
+  for (const u of utxos) {
+    const k = outpointKey(u.txid, u.vout);
+    if (locked.has(k) && !allowed.has(k)) {
+      throw new Error(`Refusing to spend protected UTXO ${k} (holds an inscription or Rune) — move it with buildRuneSplitTx, never as an ordinary input`);
+    }
+  }
+  const root = bip32.fromSeed(Buffer.from(seed), network);
+  const masterFingerprint = new Uint8Array(root.fingerprint);
+  const psbt = new bitcoin.Psbt({ network });
+  for (const u of utxos) {
+    const key = deriveTaproot(seed, network, u.derivation);
+    // NOTE: bip174's type checks want plain Uint8Array here — a Buffer
+    // (a Uint8Array subclass) is rejected for tapBip32Derivation.
+    const internalXOnly = new Uint8Array(key.internalPubkey);
+    psbt.addInput({
+      hash: Buffer.from(u.txid, 'hex').reverse(),
+      index: u.vout,
+      witnessUtxo: { script: key.output, value: BigInt(u.value) },
+      tapInternalKey: internalXOnly,
+      tapBip32Derivation: [{ masterFingerprint, pubkey: internalXOnly, path: key.path, leafHashes: [] }],
+    });
+  }
+  psbt.addOutput({ address: toAddress, value: BigInt(amountSat) });
+  if (runestone) psbt.addOutput({ script: runestone, value: 0n }); // OP_RETURN runestone: output 1, value 0
+  let changeAddress = null;
+  if (changeSat > 0) {
+    changeAddress = deriveTaproot(seed, network, { account: 0, change: 1, index: changeIndex }).address;
+    psbt.addOutput({ address: changeAddress, value: BigInt(changeSat) });
+  }
+  return { psbt, base64: psbt.toBase64(), hex: psbt.toHex(), feeSat, inputTotalSat: total, outputTotalSat: amountSat + changeSat, changeAddress };
+}
+
+// Sign every PSBT input we own. `utxos` are OUR inputs, in the same shape
+// as buildPsbt's ({ txid, vout, derivation }); inputs whose outpoint is
+// not among them are left alone (foreign inputs, or inputs already signed
+// by a counterparty — tapKeySig present). Returns { psbt, base64, hex,
+// signed: [input indices we signed or that were already signed],
+// unsigned: [input indices with no signature and no key we own] }.
+// Throws when NONE of our inputs could be signed — a silent no-op sign
+// would look like success while the PSBT stayed unsigned.
+export function signPsbt({ psbt, network, seed, utxos = [] }) {
+  const p = coercePsbt(psbt, network);
+  const byOutpoint = new Map((utxos || []).map((u) => [outpointKey(u.txid, u.vout), u.derivation]));
+  const signed = [];
+  const unsigned = [];
+  p.txInputs.forEach((inp, i) => {
+    const data = p.data.inputs[i];
+    if (data.tapKeySig || (data.tapScriptSig && data.tapScriptSig.length)) {
+      signed.push(i); // already signed by someone — leave it alone
+      return;
+    }
+    const txid = Buffer.from(inp.hash).reverse().toString('hex');
+    const derivation = byOutpoint.get(outpointKey(txid, inp.index));
+    if (!derivation) { unsigned.push(i); return; }
+    const key = deriveTaproot(seed, network, derivation);
+    p.signInput(i, tweakedKeypair(key)); // throws if the key cannot sign this input — fail loudly, never silently skip our own input
+    signed.push(i);
+  });
+  if (signed.length === 0) {
+    throw new Error('PSBT signing failed: no input could be signed — none of the inputs match a key in this wallet');
+  }
+  return { psbt: p, base64: p.toBase64(), hex: p.toHex(), signed, unsigned };
+}
+
+// Validate a PSBT — structure AND signatures — and report exactly what it
+// is. Throws on anything that makes the PSBT unusable or unsafe: no
+// inputs/outputs, an input without witnessUtxo (value/script unknown),
+// a dust output, a negative fee, an INVALID signature, or a protected
+// outpoint spent as an ordinary input. An input with NO signature yet is
+// NOT an error — it is reported in unsignedInputs (a half-signed PSBT
+// from a counterparty is normal; finalizePsbt is what refuses it).
+// Returns { inputs, outputs, signedInputs, unsignedInputs, fullySigned,
+// inputTotalSat, outputTotalSat, feeSat, feeRateSatVb }.
+export function validatePsbt(psbt, { network, protectedOutpoints = [], allowProtectedOutpoints = [] } = {}) {
+  const p = coercePsbt(psbt, network);
+  const inputs = p.txInputs;
+  const outputs = p.txOutputs;
+  if (!inputs.length) throw new Error('PSBT has no inputs');
+  if (!outputs.length) throw new Error('PSBT has no outputs');
+  const { locked, allowed } = psbtLockedSets(protectedOutpoints, allowProtectedOutpoints);
+  let inputTotalSat = 0;
+  const signedInputs = [];
+  const unsignedInputs = [];
+  inputs.forEach((inp, i) => {
+    const txid = Buffer.from(inp.hash).reverse().toString('hex');
+    const key = outpointKey(txid, inp.index);
+    if (locked.has(key) && !allowed.has(key)) {
+      throw new Error(`PSBT spends protected UTXO ${key} (holds an inscription or Rune) — move it with a Runestone split, never as an ordinary input`);
+    }
+    const data = p.data.inputs[i];
+    if (!data.witnessUtxo || !data.witnessUtxo.script || data.witnessUtxo.script.length === 0) {
+      throw new Error(`PSBT input #${i} is missing witnessUtxo — its value and script are unknown, so the fee cannot be verified`);
+    }
+    inputTotalSat += Number(data.witnessUtxo.value);
+    if (data.tapKeySig || (data.tapScriptSig && data.tapScriptSig.length)) {
+      const ok = p.validateSignaturesOfInput(i, (pubkey, hash, sig) => ecc.verifySchnorr(hash, pubkey, sig));
+      if (!ok) throw new Error(`PSBT input #${i} has an INVALID signature — refusing to finalize`);
+      signedInputs.push(i);
+    } else {
+      unsignedInputs.push(i);
+    }
+  });
+  const outputTotalSat = outputs.reduce((s, o) => s + Number(o.value), 0);
+  outputs.forEach((o, i) => {
+    const isOpReturn = o.script.length > 0 && o.script[0] === 0x6a;
+    if (!isOpReturn && Number(o.value) < 546) {
+      throw new Error(`PSBT output #${i} is dust (${Number(o.value)} sats)`);
+    }
+  });
+  const feeSat = inputTotalSat - outputTotalSat;
+  if (feeSat < 0) throw new Error(`PSBT fee is negative (${feeSat} sats) — outputs exceed inputs`);
+  const vsize = estimateTxVsize({ inputs: inputs.length, outputs: outputs.length });
+  return {
+    inputs: inputs.length, outputs: outputs.length,
+    signedInputs, unsignedInputs, fullySigned: unsignedInputs.length === 0,
+    inputTotalSat, outputTotalSat, feeSat,
+    feeRateSatVb: vsize > 0 ? feeSat / vsize : 0,
+  };
+}
+
+// Finalize a FULLY-SIGNED PSBT into a broadcastable transaction.
+// Refuses (throws) when any input is still unsigned — naming them —
+// instead of producing a half-signed transaction. Returns { hex, txid,
+// feeSat }. NOTE: finalizeAllInputs mutates the PSBT in place; pass a
+// base64/hex string (not a live instance you still need) unless the
+// mutation is what you want.
+export function finalizePsbt(psbt, { network, protectedOutpoints = [], allowProtectedOutpoints = [] } = {}) {
+  const p = coercePsbt(psbt, network);
+  const report = validatePsbt(p, { network, protectedOutpoints, allowProtectedOutpoints });
+  if (!report.fullySigned) {
+    throw new Error(`Cannot finalize: ${report.unsignedInputs.length} input(s) still unsigned: ${report.unsignedInputs.join(', ')}`);
+  }
+  p.finalizeAllInputs();
+  const tx = p.extractTransaction();
+  return { hex: tx.toHex(), txid: tx.getId(), feeSat: report.feeSat };
+}
+
+// ------------------------------------------------- backup verification
+// Onboarding: the user must PROVE they recorded the 12 words before the
+// wallet opens — tap 3 words, in order, from a shuffled grid. Pure
+// helpers, so the check is unit-testable without the DOM. The check is by
+// WORD VALUE, not button identity: tapping the right words in the right
+// order passes, anything else fails and the positions are re-drawn.
+export function pickBackupCheckPositions(count = 3, wordCount = 12) {
+  if (!Number.isInteger(count) || count < 1 || count > wordCount) {
+    throw new Error('Backup check needs 1..wordCount positions');
+  }
+  const positions = [];
+  // Rejection sampling (bytes < 252, divisible by 12) — no modulo bias.
+  while (positions.length < count) {
+    const b = crypto.getRandomValues(new Uint8Array(1))[0];
+    if (b >= 252) continue;
+    const pos = b % wordCount;
+    if (!positions.includes(pos)) positions.push(pos);
+  }
+  return positions;
+}
+
+export function checkBackupAnswers(mnemonic, positions, answers) {
+  const words = String(mnemonic || '').trim().toLowerCase().replace(/\s+/g, ' ').split(' ');
+  if (words.length !== 12) return false;
+  if (!Array.isArray(positions) || !Array.isArray(answers) || positions.length !== answers.length) return false;
+  return positions.every((p, i) => words[p] === String(answers[i] || '').trim().toLowerCase());
+}
+
+// Fisher-Yates shuffle for the word grid (UI order only — not
+// security-critical, so plain modulo is fine here).
+export function shuffledCopy(items) {
+  const a = [...items];
+  for (let i = a.length - 1; i > 0; i--) {
+    const j = crypto.getRandomValues(new Uint8Array(1))[0] % (i + 1);
+    [a[i], a[j]] = [a[j], a[i]];
+  }
+  return a;
+}
+
+// RTW-05: BIP44 gap-limit discovery (pure — the caller supplies the
+// balance lookup, so this is unit-testable without a node). Scans receive
+// then change indices from 0, stopping after GAP_LIMIT (20) consecutive
+// empty addresses on each branch. Returns every address with its balance
+// plus the last-used index per branch, so the app can persist them and the
+// receive screen can resume where the user left off. `checkBalance` must
+// resolve to confirmed sats (0 = empty); a lookup failure throws —
+// discovery never silently treats a failed lookup as empty.
+export const GAP_LIMIT = 20;
+
+export async function findUsedAddresses({ deriveAddress, checkBalance }) {
+  const entries = [];
+  let lastReceiveIndex = -1;
+  let lastChangeIndex = -1;
+  for (const change of [0, 1]) {
+    let emptyRun = 0;
+    for (let index = 0; ; index++) {
+      const address = deriveAddress({ change, index });
+      const balanceSat = await checkBalance(address);
+      if (typeof balanceSat !== 'number' || !Number.isFinite(balanceSat) || balanceSat < 0) {
+        throw new Error(`Balance lookup for ${address} returned an invalid value`);
+      }
+      entries.push({ address, derivation: { account: 0, change, index }, balanceSat });
+      if (balanceSat > 0) {
+        emptyRun = 0;
+        if (change === 0) lastReceiveIndex = index; else lastChangeIndex = index;
+      } else if (++emptyRun >= GAP_LIMIT) {
+        break;
+      }
+    }
+  }
+  return { entries, lastReceiveIndex, lastChangeIndex };
 }

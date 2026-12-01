@@ -238,7 +238,8 @@ node test/app-smoke.mjs  # browser-bundle smoke test (needs nodes + bridge)
 - **KAT SLIP-0044 coin type `314` is a PLACEHOLDER** (marked as such in
   `src/core.js` and WALLET-PLAN.md §6 Q1). It is NOT verified/registered.
   Changing it later changes every KAT address — it MUST be settled before
-  testnet.
+  testnet. *Status 2026-11-30 (security remediation RTW-08): confirmed still
+  pending DeWayn's decision — deliberately NOT changed in this remediation.*
 - **Contributor mode** — the toggle exists in Advanced, OFF by default, with
   the plain-language cost notice, but it does nothing yet (switching it on
   shows "not built yet" and stays off). No node code, no bond handling, no
@@ -295,9 +296,9 @@ node test/app-smoke.mjs  # browser-bundle smoke test (needs nodes + bridge)
       ciphertext blob; mnemonic + seed are in-memory only while unlocked);
       sensitive values cleared on lock (`mnemonic = null; seed = null;
       pendingSend = null`, password field cleared — `app.js` `lock()`).
-      Minor hardening note: the seed Buffer reference is dropped on lock
-      but the bytes are not explicitly zeroed (`fill(0)`) — GC reclaims it;
-      add explicit zeroing in the mobile build.
+      Fixed 2026-11-30 (RTW-01): the seed Buffer is now explicitly zeroed
+      with `fill(0)` before being dropped, and `draftMnemonic` is nulled
+      and all phrase/password fields are emptied on lock and wipe.
 - [x] No mainnet, no real funds, nothing published. Regtest only.
 - [ ] Third-party audit before mainnet — NOT DONE (required, see above).
 - [ ] Production backend (Neutrino light client in-app, per DESIGN.md §7.3)
@@ -309,3 +310,222 @@ node test/app-smoke.mjs  # browser-bundle smoke test (needs nodes + bridge)
       (see above). v1 shows the 12 words once.
 - [ ] Argon2id KDF option + hardware-backed storage (Keystore/Secure
       Enclave) — NOT DONE; later, mobile builds.
+
+## Security remediation 2026-11-30
+
+All findings RTW-01–RTW-07 from the 2026-11-30 audit brief, verified in
+`~/workspace/security-remediation/SECURITY-VERIFICATION-WALLET.md`, are
+fixed in this repo. RTW-08 (coin type 314) is a DECISION, not code —
+deliberately unchanged, still pending DeWayn's call. Full write-up:
+`~/workspace/security-remediation/WALLET-REMEDIATION-NOTES.md`.
+
+- **RTW-01 phrase exposure:** `lock()` now clears `#words`, `#seed-words`,
+  `#restore-phrase`, all password fields, hides the recovery panels, nulls
+  `draftMnemonic`, and zeroes the seed Buffer with `fill(0)` before
+  dropping it. Same clearing on wipe. (JS strings cannot be zeroed — only
+  the Buffer is; the mnemonic string is dropped for GC.)
+- **RTW-02 tx verification:** `decodeTx` returns per-output
+  `{address, valueSat, scriptHex, isOpReturn}` plus `outputTotalSat`,
+  `feeSat`, and the change output. The review screen renders the ACTUAL
+  decoded outputs + fee, and `verifyTxAgainstIntent` runs at review and
+  again immediately before broadcast — any mismatch blocks the send.
+- **RTW-03 BTC protection (fail closed):** the bridge no longer stamps
+  `protected: false` on unknown-status UTXOs; BTC UTXOs carry
+  `protectionUnknown: true` and `protectedKnown: false`. The app applies
+  the fail-closed gate to BTC too — ordinary BTC sends are blocked while
+  asset status is unverified (no BTC ord index on regtest).
+- **RTW-04 bridge hardening:** per-launch random token (printed at
+  startup; `BRIDGE_TOKEN` env pins it for automated tests only), required
+  as `X-Bridge-Token` on every `/api` route; strict Origin allow-list
+  (loopback origins + serialized `null` for `file://`, never `*`); Host
+  must be `127.0.0.1:<port>` / `localhost:<port>`; `Content-Type:
+  application/json` required; 256 KB body cap; `addresses` array cap 500;
+  90 s server / 60 s RPC timeouts; 600 req/min per-IP rate limit; parameter
+  validation before any RPC call. The app prompts for the token once per
+  session (`window.prompt`, in memory only, never stored).
+- **RTW-05 gap-limit discovery:** address discovery scans until 20
+  consecutive empty addresses (BIP44 gap limit) instead of the old fixed
+  receive 0–4 / change 0–1. Last-used receive index is persisted per chain
+  in `localStorage` under `kat-wallet-addr-state-v1` — plaintext usage
+  indices only (leaks at most which indices were used, never keys); the
+  encrypted-vault option was not feasible without a vault schema change.
+- **RTW-06 CSP:** `app/index.html` has a restrictive CSP meta tag
+  (`default-src 'none'`, `script-src 'self' 'wasm-unsafe-eval'`,
+  `style-src 'self'`, `connect-src` loopback `:8787` only, no frames/forms/
+  objects/fonts). The inline `<style>` moved to `app/styles.css`.
+  `wasm-unsafe-eval` is required and deliberate — the WASM is inlined as a
+  data URL and compiled from bytes in-page.
+- **RTW-07 fees + change:** the hardcoded `FEE_SAT = 1000` is gone. New
+  `/api/feerate` route (`estimatesmartfee`, conf target 6, floor 1 sat/vB,
+  2 sat/vB fallback when the node has no estimate — as on regtest). The app
+  sizes the fee from the actual tx and rotates the change address to the
+  next change index per send, persisted with the RTW-05 state.
+- **Follow-on fixes found by the smoke test:** the 120/min rate limit
+  429'd the app's own refresh (raised to 600/min); the bridge now sends
+  `Connection: close` on RPC calls (a stale pooled keep-alive socket hung
+  for ~25 s); the feerate fetch is raced against a 5 s timeout with the
+  2 sat/vB floor; overlapping refreshes are serialised per chain so a stale
+  pre-mining refresh cannot overwrite the correct post-mining balance.
+
+**Test evidence (2026-11-30, final code):**
+- `npm test` — 34/34 pass (21 core + 10 bridge + 3 lock-clear).
+- `node test/integration.mjs` — PASSED. KAT send
+  `ae3badcc28e9f54d87a05897295ff99e9c4fb2c70826f07c5406b0bee5b346cc`,
+  BTC send
+  `732429bbed18c3a52a6fb69064023c563b4763da4c895793bed177744dee18eb`;
+  RTW-03 BTC assertions green; Rune split clean; 0 protected UTXOs spent.
+- `node test/app-smoke.mjs` — PASSED (full run). UI send
+  `6c250cdf63cbb737b4735c6d3eafddd0855a91578f8e9ba4fb2413868759bccf`
+  (browser WASM signing); actual fee 426 sats at 2 sat/vB; balance after
+  send+confirm exact (400.00044018); BTC send blocked; seed panel cleared
+  on lock; lock/unlock round-trip OK.
+
+**Still open:** RTW-08 (DeWayn's decision); no BTC ord index (BTC sends
+stay blocked by design); real-browser verification — jsdom only so far,
+DeWayn's Safari playthrough still owed; third-party audit before mainnet;
+bridge is dev-only (production is the Neutrino light client, DESIGN.md
+§7.3); discovery cost (one `scantxoutset` per probed address); seed-string
+zeroing (JS strings can't be zeroed); token UX is `window.prompt`.
+
+**Rig notes (regtest):** the wallet's ord index lives at
+`~/workspace/kat-wallet/tools/ord-index` (ord on port 18081). Do NOT point
+ord at `~/workspace/rtbnxh-chain/build/regtest-ord-data` — it is a fresh
+index that never advanced, and pointing ord at it makes every KAT UTXO read
+unprotected (this exact mistake cost one failed integration run). Bridge on
+port 8787; KAT RPC 19446, BTC RPC 18443. Test mnemonic is `abandon` ×11 +
+`about`; test bridge token `remediation-test-token` (automated tests only).
+
+## Senior-owner run — 2026-12-01 ~01:05 EST (KAT-Wallet owner)
+
+**Coordination (read before editing):** the PSBT/backup agent owns `src/core.js`
+(PSBT + backup-check helpers), `test/psbt.test.js`, and the onboarding backup
+UI — do not touch those. The rewards Phase A agent owns
+`~/workspace/rtbnxh-chain/build/rewards/` (config.json, reward_service.py,
+mine120.sh) — read only, never write there. This run owns: `app/app.js`
+(contributor toggle, surgical edits only), `app/index.html` (12.375 fix,
+wordmark, contributor panel), `src/bridge.js` (`/api/contributor` endpoint),
+`tools/build-standalone.mjs` + `app/kat-wallet-standalone.html` (new),
+`test/standalone.test.js` (new). Baselines before edits (md5):
+app.js fa53fd99322191119816bd3f1c627f60, index.html
+8b72da7eb0309ac408f1adceef5db4a2, bridge.js
+cd3f5914cea1455460107d5fb6624411. `src/core.js` is under active edit by the
+PSBT agent — its md5 moves; that is expected, not drift.
+
+### (a) State verification — 2026-12-01 ~01:05 EST
+- `npm test`: **48/48 pass** (34 remediation + 9 PSBT + 3 backup-check + 2
+  RTW-03/05 extras — the PSBT agent's tests are landing green).
+- Regtest rig UP at check time: bridge 8787 (pid 6168), KAT node 19446
+  (pid 5831), BTC node 18443 (pid 5861), ord 18081 (pid 6032). Rewards
+  agent's own nodes on 19473/19477/19483 — separate ports, no collision.
+- Local tree is NOT a git repo (no .git) — all history lives on GitHub.
+- **DRIFT #1 — remediation NOT on GitHub (live check 2026-12-01 ~01:05 EST).**
+  The record said the `security-remediation` branch push (066eea92 +
+  9a5a8cee) was "COMPLETED + VERIFIED". Live GitHub state contradicts it:
+  `get_file_contents` for `app/app.js` returns SHA
+  f488ad8a51eba869c9abbada2b6c3471336834ab on BOTH the default read and the
+  `security-remediation` branch read — that file is PRE-remediation
+  (`FEE_SAT = 1000`, `SCAN_RECEIVE = 5`, no `clearSensitiveUI`, no
+  `verifyTxAgainstIntent`). Code search across RTBNXH/KAT-Wallet returns
+  ZERO hits for `clearSensitiveUI`, `verifyTxAgainstIntent`, `GAP_LIMIT`,
+  and `X-Bridge-Token`. Main head is 75cd27aa ("Wallet: rebuilt bundle
+  (ord + coin control)", 2026-11-30 21:32Z). The remediation code (RTW-01..
+  07) exists ONLY in the local tree. Do not claim it is published; the push
+  needs to be re-done (parent's call — this run reports, does not push).
+  Search reported `incomplete_results: true`, but the direct file read is
+  conclusive for app.js.
+
+### Logo decision — DeWayn 2026-12-01 ~01:01 EST (TWO logos)
+- **"KAT Emblem" is the MAIN logo** (black panther head on red circle, cyan
+  pulse line) — the token logo. File `assets/kat-emblem.png`, md5
+  63115b3dfb7a4d15495c9c8f48da93c0 (verified — matches the decided source),
+  PNG 672×672 RGBA, 391,457 bytes.
+- **"KAT" is the wordmark** (emblem + "K.A.T. KILLAH AUDIO TOOLS"). File
+  `assets/kat-wordmark.jpg`, md5 cec5c7718504f786519ba9fee8f6272c (verified),
+  JPEG 1170×1168, 59,198 bytes.
+- Standalone single-file build inlines the EMBLEM as base64 (main/token
+  logo); the wordmark is used in the KAT token details panel (brand lockup)
+  and inlined there too in the standalone file.
+
+### DRIFT #2 — UI subsidy text stale (fixed this run)
+- `app/index.html` KAT details panel said "Block reward starts at 12.5
+  KAT — the subsidy schedule is being adjusted…". WRONG after the Q29 fix:
+  the starting subsidy is **12.375 KAT exact** (verified regtest: block 1
+  coinbase 210,012.375 KAT, blocks 2–4 at 12.375). Fixed to 12.375 KAT.
+- `src/bridge.js` comments drifted: the server comment said "per-IP rate
+  limit (120/min)" while the code is 600/min, and the header endpoint list
+  omitted `/api/psbt-validate`. Comments fixed to match the code.
+
+### (c) Contributor toggle — wired 2026-12-01 (this run)
+- Decided rules (decisions.md Q21–Q24 + rewards `config.json`): Tier 1
+  phone light wallet = perks only, NO monetary reward; Tier 2 desktop
+  contributor node = reward-eligible; rewards in KAT; watched bond
+  **1,000 KAT** (spend it, lose eligibility, NO slashing); monthly epochs,
+  cap **1,000 KAT/month**. Rewards service reads: bond watched via
+  `gettxout`, eligibility = bond unspent; score = verified work only
+  (challenge 0.4 / served 0.4 / attestation 0.2 × reputation); Tier 1 and
+  ineligible nodes pay 0.
+- Wallet side: toggle persists preference
+  (`kat-wallet-contributor-v1`); ON fetches `/api/contributor` and renders
+  the status panel — decided rules always shown, live bond/epoch status
+  only when the rewards service has published state; until then the panel
+  says plainly "rewards node not connected". On a phone the panel adds:
+  this device cannot itself be a contributor node; rewards need a desktop
+  node. The toggle never claims rewards the wallet cannot verify.
+- Bridge `/api/contributor` contract: reads the rewards Phase A
+  `config.json` (locked parameters) and `state.json` when the rewards
+  agent publishes it (`~/workspace/rtbnxh-chain/build/rewards/`); absent
+  state → `{available: false, reason}` + the decided parameters. No keys,
+  no signing, read-only.
+
+### (b) Standalone single-file build — 2026-12-01 (this run)
+- `tools/build-standalone.mjs` → `app/kat-wallet-standalone.html`: inlines
+  `app/bundle.js`, `app/styles.css`, the emblem (base64, all positions)
+  and the wordmark (base64, token details panel). CSP is hash-based: the
+  builder computes sha256 of the inlined script and style and writes
+  `script-src 'sha256-…' 'wasm-unsafe-eval'` / `style-src 'sha256-…'`,
+  `img-src 'self' data:`, `connect-src` loopback only — the strict served
+  CSP is preserved in spirit (no 'unsafe-inline'). Rebuild after any
+  app/bundle change: `node tools/build-standalone.mjs`. Verified by
+  `test/standalone.test.js` (structural + jsdom load) — see evidence below.
+
+### (d) Senior review vs RTW-01..08 — 2026-12-01 (this run)
+- All markers verified present in the current local files (grep + full
+  read of src/core.js, src/bridge.js, app/app.js, app/index.html):
+  RTW-01 clearSensitiveUI + draftMnemonic null + seed.fill(0) on lock/wipe;
+  RTW-02 decodeTx + verifyTxAgainstIntent at review AND before broadcast;
+  RTW-03 protectionUnknown/protectedKnown fail-closed on both chains +
+  selection exclusion; RTW-04 token + Origin allow-list + Host check +
+  Content-Type + 256 KB cap + 600/min rate limit + 90 s/60 s timeouts +
+  /api/feerate; RTW-05 GAP_LIMIT 20 + kat-wallet-addr-state-v1; RTW-06 CSP
+  meta tag, 0 inline <style>, no inline scripts/handlers; RTW-07 feerate
+  route + size-based fee + rotating change address; RTW-08 coinType 314
+  PLACEHOLDER on all three KAT networks — UNCHANGED (still DeWayn's call).
+- No regressions found. Two doc drifts fixed (above). One note: the
+  bridge's `/api/psbt-validate` endpoint (PSBT agent) cross-checks with
+  the node via decodepsbt/finalizepsbt/testmempoolaccept and never signs —
+  consistent with the bridge's never-signs rule.
+
+### Test evidence — senior-owner run 2026-12-01
+- `npm test` before edits: 48/48 pass (2026-12-01 ~01:01 EST).
+- `npm test` after edits (2026-12-01 ~06:13 EST): **59/59 pass, 0 fail** — 48 pre-existing + 5 new contributor + 5 new standalone + 1 net from the PSBT agent's landed tests (lock-clear/backup/PSBT all green). One transient failure mid-run (lock-clear backup-grid word) did NOT reproduce on re-run — the PSBT agent was editing the backup UI at that moment; not a defect in this run's code.
+- `node --test test/standalone.test.js test/contributor.test.js`: 10/10 pass.
+- Live `/api/contributor` curl (throwaway bridge, port 18789, fixed token, REAL rewards dir): `{"available":false,"reason":"rewards node not connected — no live state published yet","rules":{"bondKat":1000,"monthlyCapKat":1000,"epoch":"monthly","rewardCurrency":"KAT","tier1":"perks only","tier2":"reward-eligible (desktop contributor node)","blocksPerMonth":17280},"live":null}` — endpoint reads the real Phase A config correctly; rewards `state.json` still unpublished (rewards agent), handled honestly.
+- Standalone build (2026-12-01 ~06:13 EST): `app/kat-wallet-standalone.html`, 6,381,269 bytes (6.09 MB), md5 `4b8aea0967f84167479940789a877a78`; bundle md5 `bfa7637aa8770473c8e749f40561e473`. Builder: `tools/build-standalone.mjs` (re-run with `node tools/build-standalone.mjs` after `npm run build`).
+- Builder lessons (found by failing tests, fixed in the builder, not worked around):
+  1. Hash the FINAL inlined bytes, not the raw bundle — the emblem data: URLs are substituted into the bundle's template strings, so the inlined script is ~1 MB longer than the bundle. First build's CSP hash never matched for this reason.
+  2. Use split/join (or a replacer function), never `String.replace` with a variable replacement string, for inlining — minified JS `$` sequences would be interpreted as substitution patterns.
+  3. CSS comments naming the logo asset paths were scrubbed to bare filenames before inlining, else the data-URL replacement turned a comment into a 500 KB data: URL (first build had emblem x8 / wordmark x2; correct is x7 / x1).
+- Standalone jsdom test drives the PSBT agent's onboarding backup check (reads the prompt, picks the 3 words) — the toggle test could not reach the main screen without it, because finish stays disabled until the check passes. No backup files were changed by this run.
+- NOT re-run in this run (deliberately skipped, owed): `node test/app-smoke.mjs` and `node test/integration.mjs` — both move funds and mine blocks on the shared regtest rig while the PSBT agent is actively using it. The standalone jsdom test covers UI create + toggle; the full regtest send flows are the PSBT agent's current territory.
+- RTW markers re-verified post-rebuild (grep): `clearSensitiveUI` (app.js), `verifyTxAgainstIntent` (core.js + app.js), `GAP_LIMIT` (core.js), `X-Bridge-Token` (bridge.js + app.js), `coinType: 314` + `PLACEHOLDER` marker intact on all three KAT networks (core.js lines 25/31/37). `src/core.js` never edited by this run (mtime 06:01 is the PSBT agent's work).
+
+### PSBT + backup verification run — 2026-12-01 (PSBT agent, this run)
+- Full record: `PSBT-NOTES.md`. Unit 59/59 (TMPDIR redirected — /tmp
+  tmpfs is full, see PSBT-NOTES.md §2). Integration PASSED: KAT PSBT
+  send `f1038c60…5ef4` (5 KAT, fee 1000 sats, node testmempoolaccept
+  allowed), BTC PSBT send `a70d99c4…c417` (0.05 BTC, allowed). App smoke
+  PASSED: UI PSBT send `735efbc2…7284` (1 KAT, 2/2 signed, fee 426
+  sats), backup verification in a fresh jsdom instance (wrong refused,
+  right + checkbox opens the wallet). The app-smoke and integration runs
+  the senior-owner note above called "owed" have now been run by this
+  run and passed. No protected UTXO spent in any send. Nothing pushed.

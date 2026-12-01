@@ -202,6 +202,20 @@ Taproot addresses are bech32m (witness v1) on both chains.
 - Exit: DeWayn opens it in a browser and uses it himself (his playthrough is
   the proof — no harness result substitutes).
 
+### M1b — PSBT + backup verification (2026-12-01, DONE — see PSBT-NOTES.md)
+- [x] Full PSBT support in src/core.js: buildPsbt / signPsbt (Taproot
+      key-path via the parity-adjusted TWEAKED keypair — the Bug 2 fix) /
+      validatePsbt / finalizePsbt, for KAT and BTC on the shared code path.
+- [x] Bridge POST /api/psbt-validate: node cross-check via decodepsbt +
+      finalizepsbt + testmempoolaccept; never signs.
+- [x] App send flow switched to build→sign→validate→finalize, review
+      screen states "Signed as PSBT (BIP174)".
+- [x] Explicit backup verification in onboarding: 3-word tap check from
+      a shuffled grid; finish gated on checkbox AND check.
+- [x] Evidence: unit 59/59, integration PASSED (KAT + BTC PSBT sends
+      confirmed on regtest), app smoke PASSED (UI PSBT send + fresh-jsdom
+      create-flow backup check). Txids in PSBT-NOTES.md.
+
 ### M2 — ord integration (waits on Step 3)
 - Wire the local ord fork index in for Rune + inscription balances and history.
 - Resolve the Runes-filter question (Step 4 test): basic filters vs. full-block
@@ -240,6 +254,9 @@ Taproot addresses are bech32m (witness v1) on both chains.
     `314` is used as a clearly-marked placeholder in v1. The correct value
     (register one, or reuse an existing assignment) is DeWayn's call — changing
     it later changes all addresses, so it must be settled before testnet.
+    *Status 2026-11-30 (security remediation RTW-08): STILL PENDING
+    DeWayn's decision — deliberately NOT changed in this remediation; the
+    code keeps `coinType: 314` with the PLACEHOLDER marker in `src/core.js`.*
 2. **Final wallet name.** Working title "KAT Wallet". DeWayn picks the final
     name himself.
 3. **Rune display source** (M2): local ord index (planned) vs. anything else.
@@ -257,3 +274,6 @@ v1 built 2026-11-30 — see `WALLET-NOTES.md` for what was built, full test
 evidence (unit 9/9, integration passed, browser-bundle smoke passed with
 real regtest txids), bugs found and fixed, and the honest stubbed/pending
 list (ord integration, mobile wrappers, audit, SLIP-0044 coin type).
+PSBT + backup verification built 2026-12-01 — see `PSBT-NOTES.md`
+(unit 59/59, integration PASSED, app smoke PASSED, KAT + BTC PSBT sends
+confirmed on regtest with txids).

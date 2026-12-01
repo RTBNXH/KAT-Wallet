@@ -4,61 +4,13 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>KAT Wallet — regtest</title>
-<style>
-  :root { color-scheme: dark; }
-  * { box-sizing: border-box; }
-  body { margin: 0; background: #0b0b10; color: #f2f2f5; font: 17px/1.5 -apple-system, "Segoe UI", Roboto, sans-serif; }
-  .wrap { max-width: 560px; margin: 0 auto; padding: 18px 16px 60px; }
-  h1 { font-size: 28px; margin: 6px 0 2px; }
-  h2 { font-size: 20px; margin: 22px 0 8px; }
-  h3 { font-size: 16px; margin: 16px 0 6px; color: #b9b9c4; }
-  p { margin: 8px 0; }
-  .sub { color: #9a9aa8; font-size: 14px; }
-  .badge { display: inline-block; background: #3a2b00; color: #ffd34d; border: 1px solid #7a5c00; border-radius: 999px; padding: 2px 10px; font-size: 13px; font-weight: 700; }
-  .card { background: #15151d; border: 1px solid #262633; border-radius: 14px; padding: 16px; margin: 12px 0; }
-  .big { font-size: 34px; font-weight: 800; letter-spacing: -0.5px; }
-  .unit { font-size: 16px; color: #9a9aa8; font-weight: 600; }
-  .row { display: flex; gap: 10px; }
-  .row > * { flex: 1; }
-  button { display: block; width: 100%; padding: 14px; margin: 8px 0; font-size: 17px; font-weight: 700; border: 0; border-radius: 12px; background: #2e6bff; color: #fff; cursor: pointer; }
-  button.secondary { background: #232330; color: #f2f2f5; border: 1px solid #343448; }
-  button.danger { background: #5c1414; color: #ffb3b3; }
-  button:disabled { opacity: 0.5; cursor: default; }
-  input, textarea, select { width: 100%; padding: 13px; margin: 6px 0; font-size: 17px; border-radius: 10px; border: 1px solid #343448; background: #0e0e14; color: #f2f2f5; }
-  textarea { min-height: 74px; resize: vertical; }
-  .mono { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 13px; word-break: break-all; }
-  .words { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin: 10px 0; }
-  .words span { background: #0e0e14; border: 1px solid #343448; border-radius: 8px; padding: 9px 10px; font-size: 15px; }
-  .words b { color: #9a9aa8; font-weight: 600; margin-right: 6px; }
-  .tabs { display: flex; gap: 8px; margin: 12px 0; }
-  .tabs button { margin: 0; padding: 10px; font-size: 15px; }
-  .tabs button.on { background: #2e6bff; }
-  .tabs button:not(.on) { background: #232330; color: #cfcfda; }
-  .tx { border-top: 1px solid #262633; padding: 10px 0; }
-  .tx:first-child { border-top: 0; }
-  .tx .amt { font-weight: 800; }
-  .tx .amt.in { color: #4ade80; }
-  .tx .amt.out { color: #f87171; }
-  .hidden { display: none !important; }
-  .err { background: #3d1212; border: 1px solid #7a2020; color: #ffc9c9; border-radius: 10px; padding: 10px 12px; margin: 10px 0; font-size: 15px; }
-  .ok { background: #0f2f1a; border: 1px solid #1f5c33; color: #b9f5cd; border-radius: 10px; padding: 10px 12px; margin: 10px 0; font-size: 15px; }
-  .note { background: #1a1a26; border: 1px solid #343448; border-radius: 10px; padding: 10px 12px; margin: 10px 0; font-size: 14px; color: #cfcfda; }
-  details { margin: 12px 0; }
-  summary { cursor: pointer; font-weight: 700; padding: 8px 0; }
-  label { display: block; font-size: 14px; color: #b9b9c4; margin-top: 10px; }
-  .toggle-row { display: flex; align-items: center; gap: 10px; margin: 8px 0; }
-  .toggle-row input { width: auto; margin: 0; }
-  .addr { background: #0e0e14; border: 1px solid #343448; border-radius: 10px; padding: 12px; }
-  /* KAT token logo (emblem: black panther head on red, cyan pulse line) —
-     local asset at ../assets/kat-emblem.png, NOT pushed to GitHub. */
-  .logo-header { width: 46px; height: 46px; border-radius: 11px; vertical-align: middle; margin-right: 10px; }
-  .logo-bal { width: 34px; height: 34px; border-radius: 8px; vertical-align: -8px; margin-right: 8px; }
-  .logo-tab { width: 18px; height: 18px; border-radius: 4px; vertical-align: -3px; margin-right: 6px; }
-  .logo-inline { width: 20px; height: 20px; border-radius: 5px; vertical-align: -4px; margin-right: 6px; }
-  .logo-detail { width: 76px; height: 76px; border-radius: 16px; float: left; margin: 0 14px 8px 0; }
-  .token-facts { font-size: 14px; color: #cfcfda; overflow: hidden; }
-  .token-facts b { color: #f2f2f5; }
-</style>
+<link rel="stylesheet" href="./styles.css">
+<!-- RTW-06: restrictive CSP (meta tag is the enforcement mechanism for
+     this static file — there is no server to send a header). The WASM
+     signer compiles from bytes decoded in-page, so script-src carries
+     'wasm-unsafe-eval'; no inline scripts, no inline styles, no remote
+     origins. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self'; connect-src http://127.0.0.1:8787 http://localhost:8787; font-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'">
 </head>
 <body>
 <div class="wrap">
@@ -86,13 +38,18 @@
         <p><b>Write these 12 words down on paper, in order.</b> This is the only time they are shown. Anyone with these words can take your coins.</p>
         <div class="words" id="words"></div>
         <label class="toggle-row"><input type="checkbox" id="wrote-down"> I wrote the 12 words down</label>
+        <div id="backup-check-box" class="hidden">
+          <p><b>Prove you saved them.</b> <span id="backup-check-prompt"></span> Tap the words below in that order — this is the only way in.</p>
+          <div class="words" id="backup-check-words"></div>
+          <p class="sub" id="backup-check-status"></p>
+        </div>
         <button id="btn-finish-create" disabled>Finish — open my wallet</button>
       </div>
     </div>
     <div class="card hidden" id="restore-box">
       <h2>Restore wallet</h2>
       <label>Your 12 words, in order, separated by spaces</label>
-      <textarea id="restore-phrase" placeholder="abandon abandon … about" autocapitalize="off" autocomplete="off" spellcheck="false"></textarea>
+      <textarea id="restore-phrase" placeholder="word1 word2 … word12" autocapitalize="off" autocomplete="off" spellcheck="false"></textarea>
       <label>New password (locks your seed on this device)</label>
       <input id="restore-pass" type="password" autocomplete="new-password" placeholder="Choose a password">
       <button id="btn-do-restore">Restore my wallet</button>
@@ -127,11 +84,12 @@
       <button id="btn-kat-details" class="secondary">KAT token details</button>
       <div id="kat-details" class="hidden">
         <img class="logo-detail" src="../assets/kat-emblem.png" alt="KAT token logo">
+        <img class="logo-wordmark" src="../assets/kat-wordmark.jpg" alt="KAT wordmark — K.A.T. Killah Audio Tools">
         <div class="token-facts">
           <p><b>Killah•Audio•Tools</b> — ticker <b>KAT</b></p>
           <p>Max supply: <b>21,000,000 KAT</b> (210,000 KAT premine sits inside it)</p>
           <p>Block time: <b>2.5 minutes</b> · Halving: every <b>840,000 blocks</b></p>
-          <p>Block reward starts at 12.5 KAT — the subsidy schedule is being adjusted so the 21M total holds with the premine inside it.</p>
+          <p>Block reward starts at <b>12.375 KAT</b> — the subsidy schedule is set so the 21M total holds with the premine inside it.</p>
           <p>Bitcoin fork with Ordinals + Runes built in, no smart contracts. Merged mining from day one.</p>
         </div>
       </div>
@@ -167,7 +125,7 @@
       <input id="send-to" placeholder="bcrt1p…" autocapitalize="off" autocomplete="off" spellcheck="false">
       <label>Amount</label>
       <input id="send-amount" inputmode="decimal" placeholder="0.00">
-      <p class="sub">Network fee: 1,000 sats (fixed on regtest). The transaction is signed on this device and only the signed transaction leaves it.</p>
+      <p class="sub">Network fee: estimated from the node fee rate and the transaction size — the review screen shows the exact fee from the signed transaction. The transaction is signed on this device and only the signed transaction leaves it.</p>
       <button id="btn-review-send">Review send</button>
       <div id="send-review" class="hidden">
         <div class="note mono" id="send-summary"></div>
@@ -197,7 +155,8 @@
       <div class="mono" id="node-status">…</div>
       <h3>Contributor mode</h3>
       <label class="toggle-row"><input type="checkbox" id="contributor-toggle"> Run as a contributor node (desktop only)</label>
-      <div class="note">Off by default. Turning this on later lets a desktop computer help keep the KAT network running — it uses extra bandwidth and battery, and it does <b>not</b> make your phone a full node or a miner. Contributor rewards need a 1,000 KAT bond and are decided by the network rules, not by this wallet. <b>This switch does nothing yet</b> — it is here so the choice is visible before the feature lands.</div>
+      <div class="note">Off by default. Turning this on lets a desktop computer help keep the KAT network running — it uses extra bandwidth and battery, and it does <b>not</b> make your phone a full node or a miner. Contributor rewards need a 1,000 KAT bond and are decided by the network rules, not by this wallet. A phone wallet earns perks only, never KAT rewards.</div>
+      <div id="contributor-status" class="hidden"></div>
       <h3>Your seed phrase</h3>
       <button id="btn-show-seed" class="secondary">Show my 12 words</button>
       <div id="seed-box" class="hidden">
