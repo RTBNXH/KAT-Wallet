@@ -31450,6 +31450,9 @@
       // scriptPubKey
     };
   }
+  function getChangeAddress(seed2, network, index = 0, account = 0) {
+    return deriveTaproot(seed2, network, { account, change: 1, index }).address;
+  }
   function isValidAddress(address, network) {
     try {
       const decoded = address_exports.fromBech32(address);
@@ -31486,7 +31489,7 @@
     const pt = await crypto.subtle.decrypt({ name: "AES-GCM", iv: unb64(blob.iv) }, key, unb64(blob.data));
     return Buffer.from(pt);
   }
-  function buildSignedTx({ network, seed: seed2, utxos, toAddress, amountSat, feeSat, protectedOutpoints = [], allowProtectedOutpoints = [], runestone = null }) {
+  function buildSignedTx({ network, seed: seed2, utxos, toAddress, amountSat, feeSat, protectedOutpoints = [], allowProtectedOutpoints = [], runestone = null, changeIndex = 0 }) {
     if (!isValidAddress(toAddress, network)) throw new Error("Invalid destination address for " + network.bech32);
     const total = utxos.reduce((s, u) => s + u.value, 0);
     const changeSat = total - amountSat - feeSat;
@@ -31507,7 +31510,7 @@
     tx.addOutput(address_exports.toOutputScript(toAddress, network), BigInt(amountSat));
     if (runestone) tx.addOutput(runestone, 0n);
     if (changeSat > 0) {
-      const changeKey = deriveTaproot(seed2, network, { account: 0, change: 1, index: 0 });
+      const changeKey = deriveTaproot(seed2, network, { account: 0, change: 1, index: changeIndex });
       tx.addOutput(changeKey.output, BigInt(changeSat));
     }
     const prevOutScripts = keys.map((k) => k.output);
@@ -31526,16 +31529,96 @@
     });
     return tx.toHex();
   }
-  function decodeTx(hex) {
+  function decodeTx(hex, opts = {}) {
     const tx = Transaction.fromHex(hex);
-    return { txid: tx.getId(), hex, inputs: tx.ins.length, outputs: tx.outs.length };
+    const network = opts.network || null;
+    const outputs2 = tx.outs.map((o) => {
+      let address = null;
+      if (network) {
+        try {
+          address = address_exports.fromOutputScript(o.script, network);
+        } catch {
+          address = null;
+        }
+      }
+      return {
+        address,
+        valueSat: Number(o.value),
+        scriptHex: Buffer.from(o.script).toString("hex"),
+        isOpReturn: o.script.length > 0 && o.script[0] === 106
+      };
+    });
+    const outputTotalSat = outputs2.reduce((s, o) => s + o.valueSat, 0);
+    let feeSat = null;
+    if (Array.isArray(opts.inputValues) && opts.inputValues.length === tx.ins.length) {
+      feeSat = opts.inputValues.reduce((s, v) => s + Number(v), 0) - outputTotalSat;
+    }
+    let changeIndex = -1;
+    if (opts.changeAddress) {
+      changeIndex = outputs2.findIndex((o) => o.address === opts.changeAddress);
+    } else {
+      const nonDest = outputs2.map((o, i) => ({ o, i })).filter(({ o }) => !o.isOpReturn && o.address !== opts.destinationAddress);
+      if (nonDest.length === 1) changeIndex = nonDest[0].i;
+    }
+    return {
+      txid: tx.getId(),
+      hex,
+      inputs: tx.ins.length,
+      outputs: tx.outs.length,
+      outputsDetail: outputs2,
+      outputTotalSat,
+      feeSat,
+      changeIndex,
+      changeAddress: changeIndex >= 0 ? outputs2[changeIndex].address : null,
+      changeSat: changeIndex >= 0 ? outputs2[changeIndex].valueSat : 0
+    };
+  }
+  function verifyTxAgainstIntent(hex, { network, toAddress, amountSat, feeSat, changeAddress = null, inputValues = null }) {
+    const decoded = decodeTx(hex, { network, inputValues, changeAddress, destinationAddress: toAddress });
+    const errors = [];
+    const destOutputs = decoded.outputsDetail.filter((o) => o.address === toAddress);
+    if (destOutputs.length !== 1) {
+      errors.push(`expected exactly 1 output to ${toAddress}, found ${destOutputs.length}`);
+    } else if (destOutputs[0].valueSat !== amountSat) {
+      errors.push(`destination output is ${destOutputs[0].valueSat} sats, intent was ${amountSat} sats`);
+    }
+    if (decoded.feeSat === null) {
+      errors.push("cannot compute the actual fee \u2014 input values were not supplied");
+    } else if (decoded.feeSat !== feeSat) {
+      errors.push(`actual fee is ${decoded.feeSat} sats, intent was ${feeSat} sats`);
+    }
+    if (changeAddress) {
+      if (decoded.changeIndex < 0) errors.push(`no output pays the expected change address ${changeAddress}`);
+    } else if (decoded.outputsDetail.some((o) => !o.isOpReturn && o.address !== toAddress && decoded.changeIndex < 0)) {
+      errors.push("unexpected extra output that is neither the destination nor change");
+    }
+    if (decoded.feeSat !== null && decoded.feeSat < 0) errors.push(`negative fee ${decoded.feeSat} \u2014 outputs exceed inputs`);
+    if (errors.length) {
+      throw new Error("Signed transaction does not match the approved intent: " + errors.join("; "));
+    }
+    return decoded;
+  }
+  function estimateTxVsize({ inputs: inputs2, outputs: outputs2, runestoneBytes = 0 }) {
+    const base2 = 11 + inputs2 * 58 + outputs2 * 43;
+    return base2 + (runestoneBytes > 0 ? runestoneBytes + 2 : 0);
+  }
+  function estimateFeeSat({ inputs: inputs2, outputs: outputs2, feeRateSatVb, runestoneBytes = 0 }) {
+    const rate = Math.max(1, Math.ceil(feeRateSatVb));
+    return Math.ceil(estimateTxVsize({ inputs: inputs2, outputs: outputs2, runestoneBytes }) * rate);
   }
   function outpointKey(txid, vout) {
     return `${txid}:${vout}`;
   }
+  function checkProtectionGate(chain2, protectedKnown, protectedReason = "") {
+    if (!protectedKnown) {
+      throw new Error(
+        `Cannot verify which ${chain2.toUpperCase()} UTXOs hold Runes or inscriptions` + (protectedReason ? ` \u2014 ${protectedReason}` : "") + ". Send blocked to protect them."
+      );
+    }
+  }
   function selectSpendableUtxos(utxos, amountSat, feeSat, protectedOutpoints = []) {
     const locked = new Set((protectedOutpoints instanceof Set ? [...protectedOutpoints] : protectedOutpoints || []).map((k) => String(k)));
-    const spendable = utxos.filter((u) => !locked.has(outpointKey(u.txid, u.vout)));
+    const spendable = utxos.filter((u) => !locked.has(outpointKey(u.txid, u.vout)) && !u.protectionUnknown);
     spendable.sort((a, b) => a.value - b.value || (a.txid < b.txid ? -1 : a.txid > b.txid ? 1 : a.vout - b.vout));
     const need = amountSat + feeSat;
     const picked = [];
@@ -31546,18 +31629,42 @@
       if (total >= need) break;
     }
     if (total < need) {
-      throw new Error(`Insufficient spendable funds: have ${total}, need ${need} (${utxos.length - spendable.length} protected UTXO(s) excluded \u2014 they hold an inscription or Rune)`);
+      throw new Error(`Insufficient spendable funds: have ${total}, need ${need} (${utxos.length - spendable.length} protected or unknown-status UTXO(s) excluded \u2014 they hold an inscription or Rune, or their status could not be verified)`);
     }
     return picked;
+  }
+  var GAP_LIMIT = 20;
+  async function findUsedAddresses({ deriveAddress, checkBalance }) {
+    const entries = [];
+    let lastReceiveIndex = -1;
+    let lastChangeIndex = -1;
+    for (const change of [0, 1]) {
+      let emptyRun = 0;
+      for (let index = 0; ; index++) {
+        const address = deriveAddress({ change, index });
+        const balanceSat = await checkBalance(address);
+        if (typeof balanceSat !== "number" || !Number.isFinite(balanceSat) || balanceSat < 0) {
+          throw new Error(`Balance lookup for ${address} returned an invalid value`);
+        }
+        entries.push({ address, derivation: { account: 0, change, index }, balanceSat });
+        if (balanceSat > 0) {
+          emptyRun = 0;
+          if (change === 0) lastReceiveIndex = index;
+          else lastChangeIndex = index;
+        } else if (++emptyRun >= GAP_LIMIT) {
+          break;
+        }
+      }
+    }
+    return { entries, lastReceiveIndex, lastChangeIndex };
   }
 
   // app/app.js
   globalThis.Buffer = import_buffer.Buffer;
   var BRIDGE = "http://127.0.0.1:8787";
   var VAULT_KEY = "kat-wallet-vault-v1";
-  var FEE_SAT = 1e3;
-  var SCAN_RECEIVE = 5;
-  var SCAN_CHANGE = 2;
+  var ADDR_STATE_KEY = "kat-wallet-addr-state-v1";
+  var FEE_RATE_FALLBACK_SAT_VB = 2;
   var $ = (id) => document.getElementById(id);
   var msg = $("msg");
   function showErr(t) {
@@ -31577,10 +31684,56 @@
   var seed = null;
   var sendChain = "kat";
   var recvChain = "kat";
-  var recvIndex = { kat: 0, btc: 0 };
+  function loadAddrState() {
+    try {
+      return JSON.parse(localStorage.getItem(ADDR_STATE_KEY) || "{}");
+    } catch {
+      return {};
+    }
+  }
+  function saveAddrState(state) {
+    try {
+      localStorage.setItem(ADDR_STATE_KEY, JSON.stringify(state));
+    } catch {
+    }
+  }
+  var addrState = loadAddrState();
+  var recvIndex = { kat: addrState.kat?.recv ?? 0, btc: addrState.btc?.recv ?? 0 };
+  var nextChangeIndex = { kat: addrState.kat?.nextChange ?? 0, btc: addrState.btc?.nextChange ?? 0 };
+  function persistAddrState() {
+    addrState = {
+      kat: { recv: recvIndex.kat, nextChange: nextChangeIndex.kat },
+      btc: { recv: recvIndex.btc, nextChange: nextChangeIndex.btc }
+    };
+    saveAddrState(addrState);
+  }
   var pendingSend = null;
+  var bridgeToken = null;
+  function getBridgeToken() {
+    if (bridgeToken) return bridgeToken;
+    if (typeof window !== "undefined" && window.__BRIDGE_TOKEN__) {
+      bridgeToken = String(window.__BRIDGE_TOKEN__);
+      return bridgeToken;
+    }
+    return null;
+  }
+  function promptBridgeToken() {
+    try {
+      const t = window.prompt("Bridge token (printed in the bridge console when it started):");
+      if (t && t.trim()) bridgeToken = t.trim();
+    } catch {
+    }
+    return bridgeToken;
+  }
   async function bridge(path, body) {
-    const res = await fetch(BRIDGE + path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    if (!getBridgeToken()) promptBridgeToken();
+    const headers = { "Content-Type": "application/json" };
+    if (bridgeToken) headers["X-Bridge-Token"] = bridgeToken;
+    const res = await fetch(BRIDGE + path, { method: "POST", headers, body: JSON.stringify(body) });
+    if (res.status === 401) {
+      bridgeToken = null;
+      throw new Error("Bridge token rejected \u2014 restart the bridge and paste the new token from its console.");
+    }
     const j = await res.json();
     if (j.error) throw new Error(`Bridge ${path}: ${j.error}`);
     return j;
@@ -31597,11 +31750,40 @@
       return false;
     }
   }
-  function lock() {
+  function clearSensitiveUI() {
+    draftMnemonic = null;
+    if (seed) {
+      try {
+        seed.fill(0);
+      } catch {
+      }
+    }
     mnemonic = null;
     seed = null;
     pendingSend = null;
-    $("unlock-pass").value = "";
+    for (const id of ["words", "seed-words"]) {
+      const el = $(id);
+      if (el) el.innerHTML = "";
+    }
+    for (const id of ["restore-phrase", "create-pass", "create-pass2", "restore-pass", "unlock-pass", "send-to", "send-amount"]) {
+      const el = $(id);
+      if (el) el.value = "";
+    }
+    for (const id of ["words-box", "seed-box", "send-review", "create-box", "restore-box"]) {
+      const el = $(id);
+      if (el) el.classList.add("hidden");
+    }
+    const sr = $("send-result");
+    if (sr) sr.innerHTML = "";
+    const ss = $("send-summary");
+    if (ss) ss.textContent = "";
+    const wd = $("wrote-down");
+    if (wd) wd.checked = false;
+    const fb = $("btn-finish-create");
+    if (fb) fb.disabled = true;
+  }
+  function lock() {
+    clearSensitiveUI();
     showScreen("unlock");
   }
   var draftMnemonic = null;
@@ -31637,6 +31819,10 @@
       seed = mnemonicToSeed(mnemonic);
       $("create-pass").value = "";
       $("create-pass2").value = "";
+      $("words").innerHTML = "";
+      $("words-box").classList.add("hidden");
+      $("wrote-down").checked = false;
+      $("btn-finish-create").disabled = true;
       enterMain();
       showOk("Wallet created. Your 12 words are locked on this device with your password.");
     } catch (e) {
@@ -31723,33 +31909,57 @@
   $("send-btc").onclick = () => setChain("send", "btc");
   $("recv-kat").onclick = () => setChain("recv", "kat");
   $("recv-btc").onclick = () => setChain("recv", "btc");
-  function scanAddresses(chain2) {
-    const out = [];
-    for (let i = 0; i < SCAN_RECEIVE; i++) {
-      const d = { account: 0, change: 0, index: i };
-      out.push({ address: deriveTaproot(seed, net(chain2), d).address, derivation: d });
+  var discoveredCache = { kat: null, btc: null };
+  var discoveredInflight = { kat: null, btc: null };
+  async function discoverAddresses(chain2, { force = false } = {}) {
+    for (; ; ) {
+      if (discoveredCache[chain2] && !force) return discoveredCache[chain2];
+      if (discoveredInflight[chain2]) {
+        try {
+          await discoveredInflight[chain2];
+        } catch {
+        }
+        if (!force && discoveredCache[chain2]) return discoveredCache[chain2];
+        continue;
+      }
+      break;
     }
-    for (let i = 0; i < SCAN_CHANGE; i++) {
-      const d = { account: 0, change: 1, index: i };
-      out.push({ address: deriveTaproot(seed, net(chain2), d).address, derivation: d });
+    const p = (async () => {
+      const res = await findUsedAddresses({
+        deriveAddress: ({ change, index }) => deriveTaproot(seed, net(chain2), { account: 0, change, index }).address,
+        checkBalance: async (address) => (await bridge("/api/balance", { chain: chain2, address })).confirmedSat
+      });
+      if (res.lastReceiveIndex >= 0) {
+        recvIndex[chain2] = Math.max(recvIndex[chain2], res.lastReceiveIndex);
+        persistAddrState();
+      }
+      discoveredCache[chain2] = res;
+      return res;
+    })();
+    discoveredInflight[chain2] = p;
+    try {
+      return await p;
+    } finally {
+      if (discoveredInflight[chain2] === p) discoveredInflight[chain2] = null;
     }
-    return out;
   }
   async function refreshBalances() {
     for (const chain2 of ["kat", "btc"]) {
-      let total = 0;
-      let failed = 0;
-      for (const a of scanAddresses(chain2)) {
+      let d = null;
+      let lastErr = null;
+      for (let attempt = 0; attempt < 2 && !d; attempt++) {
         try {
-          total += (await bridge("/api/balance", { chain: chain2, address: a.address })).confirmedSat;
-        } catch {
-          failed++;
+          d = await discoverAddresses(chain2, { force: true });
+        } catch (e) {
+          lastErr = e;
+          if (attempt === 0) await new Promise((r) => setTimeout(r, 2e3));
         }
       }
-      if (failed) {
-        $("sync-note").textContent = `Balance may be incomplete \u2014 ${failed} address check(s) failed on ${chain2.toUpperCase()}. Tap Refresh to retry.`;
+      if (!d) {
+        $("sync-note").textContent = `Balance may be incomplete \u2014 ${chain2.toUpperCase()} discovery failed (${lastErr.message}). Tap Refresh to retry.`;
         continue;
       }
+      const total = d.entries.reduce((s, e) => s + e.balanceSat, 0);
       $("bal-" + chain2).textContent = fmt(total);
     }
   }
@@ -31780,6 +31990,7 @@
   };
   $("btn-new-addr").onclick = () => {
     recvIndex[recvChain]++;
+    persistAddrState();
     showRecvAddr();
   };
   async function refreshHistory() {
@@ -31788,7 +31999,7 @@
     try {
       const all = [];
       for (const chain2 of ["kat", "btc"]) {
-        const addrs = scanAddresses(chain2).map((a) => a.address);
+        const addrs = (await discoverAddresses(chain2)).entries.map((a) => a.address);
         const h3 = await bridge("/api/history", { chain: chain2, addresses: addrs });
         for (const t of h3.transactions) all.push({ ...t, chain: chain2 });
       }
@@ -31811,7 +32022,7 @@
     const list = $("runes-list");
     list.innerHTML = '<p class="sub">Loading\u2026</p>';
     try {
-      const addrs = scanAddresses("kat").map((a) => a.address);
+      const addrs = (await discoverAddresses("kat")).entries.map((a) => a.address);
       const r = await bridge("/api/runes", { chain: "kat", addresses: addrs });
       if (!r.connected) {
         list.innerHTML = `<div class="note"><b>Not connected yet.</b> ${escapeHtml(r.reason || "ord index not connected.")} Rune balances need the ord index \u2014 this tab shows nothing until it is live. No balance here is real until then, and none is invented.</div>`;
@@ -31832,6 +32043,17 @@
       list.innerHTML = `<p class="sub">Runes unavailable: ${escapeHtml(e.message)}</p>`;
     }
   }
+  async function getFeeRateSatVb(chain2) {
+    try {
+      const r = await Promise.race([
+        bridge("/api/feerate", { chain: chain2 }),
+        new Promise((_, reject) => setTimeout(() => reject(new Error("feerate timeout")), 5e3))
+      ]);
+      if (typeof r.feerateSatVb === "number" && r.feerateSatVb > 0) return r.feerateSatVb;
+    } catch {
+    }
+    return FEE_RATE_FALLBACK_SAT_VB;
+  }
   $("btn-review-send").onclick = async () => {
     clearMsg();
     $("send-result").innerHTML = "";
@@ -31840,22 +32062,48 @@
     if (!isValidAddress(to, net(sendChain))) return showErr("That address is not valid for " + sendChain.toUpperCase() + " regtest.");
     if (!amount || amount <= 0) return showErr("Enter an amount greater than 0.");
     try {
-      const res = await bridge("/api/utxos", { chain: sendChain, addresses: scanAddresses(sendChain) });
-      if (sendChain === "kat" && !res.protectedKnown) {
-        return showErr("Cannot verify which UTXOs hold Runes or inscriptions \u2014 the ord index is unreachable (" + (res.protectedReason || "unknown") + "). Send blocked to protect them. Start the ord server and try again.");
-      }
-      const protectedSet = new Set((res.utxos || []).filter((u) => u.protected).map((u) => outpointKey(u.txid, u.vout)));
+      const addrs = (await discoverAddresses(sendChain)).entries;
+      const res = await bridge("/api/utxos", { chain: sendChain, addresses: addrs });
+      checkProtectionGate(sendChain, res.protectedKnown, res.protectedReason);
+      const protectedSet = new Set(
+        (res.utxos || []).filter((u) => u.protected || u.protectionUnknown).map((u) => outpointKey(u.txid, u.vout))
+      );
       const amountSat = Math.round(amount * 1e8);
-      const spendable = selectSpendableUtxos(res.utxos, amountSat, FEE_SAT, protectedSet);
-      const hex = buildSignedTx({ network: net(sendChain), seed, utxos: spendable, toAddress: to, amountSat, feeSat: FEE_SAT, protectedOutpoints: protectedSet });
-      const decoded = decodeTx(hex);
-      pendingSend = { hex, chain: sendChain };
+      const feeRateSatVb = await getFeeRateSatVb(sendChain);
+      let feeSat = estimateFeeSat({ inputs: 1, outputs: 2, feeRateSatVb });
+      let spendable = [];
+      for (let i = 0; i < 3; i++) {
+        spendable = selectSpendableUtxos(res.utxos, amountSat, feeSat, protectedSet);
+        const nextFee = estimateFeeSat({ inputs: spendable.length, outputs: 2, feeRateSatVb });
+        if (nextFee === feeSat) break;
+        feeSat = nextFee;
+      }
+      const changeIndex = nextChangeIndex[sendChain];
+      const expectedChangeSat = spendable.reduce((s, u) => s + u.value, 0) - amountSat - feeSat;
+      const changeAddress = expectedChangeSat > 0 ? getChangeAddress(seed, net(sendChain), changeIndex) : null;
+      const hex = buildSignedTx({ network: net(sendChain), seed, utxos: spendable, toAddress: to, amountSat, feeSat, changeIndex, protectedOutpoints: protectedSet });
+      const inputValues = spendable.map((u) => u.value);
+      const decoded = verifyTxAgainstIntent(hex, {
+        network: net(sendChain),
+        toAddress: to,
+        amountSat,
+        feeSat,
+        changeAddress,
+        inputValues
+      });
+      const intent = { toAddress: to, amountSat, feeSat, changeAddress, inputValues };
+      pendingSend = { hex, chain: sendChain, intent };
       const lockedNote = protectedSet.size ? `
 Protected (locked, never spent): ${protectedSet.size} UTXO(s) holding a Rune or inscription` : "";
+      const outLines = decoded.outputsDetail.map((o, i) => {
+        const role = o.isOpReturn ? "runestone" : o.address === to ? "destination" : o.address === changeAddress ? "change" : "other";
+        return `  ${i + 1}. ${o.address || "(OP_RETURN)"} \u2014 ${fmt(o.valueSat)} ${sendChain.toUpperCase()} (${role})`;
+      }).join("\n");
       $("send-summary").textContent = `Send ${fmt(amountSat)} ${sendChain.toUpperCase()} to ${to}
-Fee ${fmt(FEE_SAT)} ${sendChain.toUpperCase()}
-Inputs: ${decoded.inputs} \xB7 Outputs: ${decoded.outputs}${lockedNote}
-Tx size: ${hex.length / 2} bytes (signed on this device)`;
+Fee ${fmt(decoded.feeSat)} ${sendChain.toUpperCase()} (actual, from the signed transaction \xB7 ${feeRateSatVb} sat/vB)
+Decoded outputs of the signed transaction:
+${outLines}
+Inputs: ${decoded.inputs} \xB7 Tx size: ${hex.length / 2} bytes (signed on this device)${lockedNote}`;
       $("send-review").classList.remove("hidden");
     } catch (e) {
       showErr("Cannot build this send: " + e.message);
@@ -31869,14 +32117,19 @@ Tx size: ${hex.length / 2} bytes (signed on this device)`;
     if (!pendingSend) return;
     clearMsg();
     try {
+      verifyTxAgainstIntent(pendingSend.hex, { network: net(pendingSend.chain), ...pendingSend.intent });
       const r = await bridge("/api/broadcast", { chain: pendingSend.chain, hex: pendingSend.hex });
       $("send-result").innerHTML = `<div class="ok">Sent. Transaction ID:<br><span class="mono">${escapeHtml(r.txid)}</span><br><span class="sub">It confirms when the next regtest block is mined.</span></div>`;
       $("send-review").classList.add("hidden");
       $("send-to").value = "";
       $("send-amount").value = "";
+      nextChangeIndex[pendingSend.chain]++;
+      persistAddrState();
       pendingSend = null;
       await refreshBalances();
     } catch (e) {
+      pendingSend = null;
+      $("send-review").classList.add("hidden");
       showErr("Broadcast failed: " + e.message);
     }
   };
