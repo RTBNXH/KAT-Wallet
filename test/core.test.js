@@ -188,6 +188,42 @@ test('coin control: buildRuneSplitTx moves the rune intact, fee from cardinal fu
   assert.throws(() => buildRuneSplitTx({ network: NETWORKS.katRegtest, seed, runeUtxo, feeUtxo: runeUtxo, toAddress: dest, feeSat: 1000, runeId: '118:1', runeAmount: '1000', protectedOutpoints: locked }), /different outpoints/);
 });
 
+test('M-2: coin control also refuses UTXO objects carrying protected === true, with no caller list', () => {
+  // Regression: on the old code all three functions looked ONLY at the
+  // caller-passed protectedOutpoints list. A caller that forgot the list
+  // could spend a protected UTXO. Now the `protected === true` flag on
+  // the UTXO object itself (stamped by the bridge from the ord index)
+  // locks the outpoint regardless of what the caller passed.
+  const seed = mnemonicToSeed(TEST_MNEMONIC);
+  const dest = getReceiveAddress(seed, NETWORKS.btcRegtest, 5);
+  const runeUtxo = { txid: 'aa'.repeat(32), vout: 0, value: 10000, derivation: { account: 0, change: 0, index: 0 }, protected: true };
+  const plain = { txid: 'bb'.repeat(32), vout: 1, value: 500000000, derivation: { account: 0, change: 0, index: 0 }, protected: false };
+  assert.throws(
+    () => buildSignedTx({ network: NETWORKS.btcRegtest, seed, utxos: [runeUtxo, plain], toAddress: dest, amountSat: 100000000, feeSat: 1000 }),
+    /Refusing to spend protected UTXO/,
+  );
+  assert.throws(() => selectSpendableUtxos([runeUtxo], 5000, 1000), /Insufficient spendable funds/);
+  // The sanctioned split still works: the rune UTXO is protected-flagged,
+  // but buildRuneSplitTx names it in allowProtectedOutpoints itself.
+  const feeUtxo = { txid: 'dd'.repeat(32), vout: 0, value: 50000, derivation: { account: 0, change: 1, index: 0 } };
+  const runeForSplit = { txid: 'cc'.repeat(32), vout: 1, value: 10000, derivation: { account: 0, change: 0, index: 0 }, protected: true, inscriptions: [], runes: { 'KILLAH•AUDIO•TOOLS': { amount: '1000' } } };
+  const katDest = getReceiveAddress(seed, NETWORKS.katRegtest, 1);
+  const hex = buildRuneSplitTx({
+    network: NETWORKS.katRegtest, seed, runeUtxo: runeForSplit, feeUtxo,
+    toAddress: katDest, feeSat: 1000, runeId: '118:1', runeAmount: '1000',
+  });
+  assert.equal(bitcoin.Transaction.fromHex(hex).ins.length, 2);
+  // A protected-flagged fee UTXO is refused even with no caller list.
+  assert.throws(
+    () => buildRuneSplitTx({
+      network: NETWORKS.katRegtest, seed, runeUtxo: runeForSplit,
+      feeUtxo: { ...feeUtxo, protected: true }, toAddress: katDest,
+      feeSat: 1000, runeId: '118:1', runeAmount: '1000',
+    }),
+    /Fee UTXO is protected/,
+  );
+});
+
 // --- RTW-02: transaction verification -------------------------------------
 test('RTW-02: decodeTx returns per-output addresses/values and the real fee', () => {
   const seed = mnemonicToSeed(TEST_MNEMONIC);

@@ -22,19 +22,19 @@ export const NETWORKS = {
     label: 'KAT', chain: 'kat', net: 'main',
     messagePrefix: '\x18Killah Audio Tools Signed Message:\n',
     bech32: 'kat', bip32: { public: 0x0a4b4154, private: 0x0a4b4155 },
-    pubKeyHash: 75, scriptHash: 63, wif: 203, coinType: 314, slip44Note: 'PLACEHOLDER — see WALLET-PLAN.md §6 Q1',
+    pubKeyHash: 75, scriptHash: 63, wif: 203, coinType: 3001, slip44Note: 'SLIP-0044 3001, settled 2026-12-01 — verified free in the registry that day',
   },
   katTest: {
     label: 'KAT', chain: 'kat', net: 'test',
     messagePrefix: '\x18Killah Audio Tools Signed Message:\n',
     bech32: 'tkat', bip32: { public: 0x0a4b4156, private: 0x0a4b4157 },
-    pubKeyHash: 109, scriptHash: 198, wif: 241, coinType: 314, slip44Note: 'PLACEHOLDER — see WALLET-PLAN.md §6 Q1',
+    pubKeyHash: 109, scriptHash: 198, wif: 241, coinType: 3001, slip44Note: 'SLIP-0044 3001, settled 2026-12-01 — verified free in the registry that day',
   },
   katRegtest: {
     label: 'KAT', chain: 'kat', net: 'regtest',
     messagePrefix: '\x18Killah Audio Tools Signed Message:\n',
     bech32: 'bcrt', bip32: { public: 0x043587cf, private: 0x04358394 },
-    pubKeyHash: 111, scriptHash: 196, wif: 239, coinType: 314, slip44Note: 'PLACEHOLDER — see WALLET-PLAN.md §6 Q1',
+    pubKeyHash: 111, scriptHash: 196, wif: 239, coinType: 3001, slip44Note: 'SLIP-0044 3001, settled 2026-12-01 — verified free in the registry that day',
   },
   btcMain: {
     label: 'BTC', chain: 'btc', net: 'main',
@@ -151,7 +151,11 @@ export function buildSignedTx({ network, seed, utxos, toAddress, amountSat, feeS
   // Coin control (deterministic): never spend a protected UTXO as an ordinary
   // input — it holds an inscription or a Rune and spending it that way burns
   // it. Only buildRuneSplitTx may name one, via allowProtectedOutpoints.
-  const locked = new Set((protectedOutpoints instanceof Set ? [...protectedOutpoints] : protectedOutpoints || []).map((k) => String(k)));
+  // M-2: protection comes from TWO independent sources — the caller-passed
+  // list AND the `protected === true` flag on the UTXO object itself
+  // (stamped by the bridge from the ord index). Either one locks the
+  // outpoint; a caller that forgets the list still cannot spend it.
+  const locked = lockedOutpoints(utxos, protectedOutpoints);
   const allowed = new Set((allowProtectedOutpoints instanceof Set ? [...allowProtectedOutpoints] : allowProtectedOutpoints || []).map((k) => String(k)));
   for (const u of utxos) {
     const k = outpointKey(u.txid, u.vout);
@@ -285,10 +289,28 @@ export function estimateFeeSat({ inputs, outputs, feeRateSatVb, runestoneBytes =
 // ordinary fee/input — spending it that way burns the Rune and loses the
 // inscription. Protection is deterministic: the bridge asks the local ord
 // index which outpoints hold inscriptions/Runes (see /api/utxos), and the
-// signer refuses to spend any of them. There is no manual freeze list to go
-// stale, and no "spend anyway" path in the app — the ONLY sanctioned way to
+// signer refuses to spend any of them. Protection has TWO independent
+// sources (M-2): the caller-passed protectedOutpoints list AND the
+// `protected === true` flag on the UTXO object itself — either one locks
+// the outpoint. There is no manual freeze list to go stale, and no "spend
+// anyway" path in the app — the ONLY sanctioned way to
 // move a protected UTXO is buildRuneSplitTx below, which carries a Runestone.
 export function outpointKey(txid, vout) { return `${txid}:${vout}`; }
+
+// M-2: the caller-passed protected list is ONE source of protection, not
+// the only one. A UTXO object that carries `protected === true` (the
+// bridge stamps this from the ord index — see /api/utxos) is locked
+// regardless of what the caller passed, so a caller that forgets the list
+// still cannot spend a protected UTXO. allowProtectedOutpoints still wins
+// for the sanctioned split path (buildRuneSplitTx names the rune UTXO
+// there). The returned set is the UNION of both sources.
+function lockedOutpoints(utxos, protectedOutpoints) {
+  const locked = new Set((protectedOutpoints instanceof Set ? [...protectedOutpoints] : protectedOutpoints || []).map((k) => String(k)));
+  for (const u of utxos || []) {
+    if (u && u.protected === true) locked.add(outpointKey(u.txid, u.vout));
+  }
+  return locked;
+}
 
 // RTW-03: fail-closed gate for BOTH chains. A send may proceed only when
 // the bridge verified asset status (protectedKnown === true). Unknown
@@ -308,11 +330,13 @@ export function checkProtectionGate(chain, protectedKnown, protectedReason = '')
 // Protected outpoints are excluded before selection, never during it.
 // RTW-03: a UTXO whose protection status is UNKNOWN
 // (u.protectionUnknown === true) is excluded exactly like a protected one —
-// unknown is never selected as spendable. Throws when the spendable
+// unknown is never selected as spendable. M-2: a UTXO carrying
+// `protected === true` on the object is excluded too, even when the caller
+// passed no protected list at all. Throws when the spendable
 // balance cannot cover amount + fee — the caller must not fall back to
 // protected funds.
 export function selectSpendableUtxos(utxos, amountSat, feeSat, protectedOutpoints = []) {
-  const locked = new Set((protectedOutpoints instanceof Set ? [...protectedOutpoints] : protectedOutpoints || []).map((k) => String(k)));
+  const locked = lockedOutpoints(utxos, protectedOutpoints);
   const spendable = utxos.filter((u) => !locked.has(outpointKey(u.txid, u.vout)) && !u.protectionUnknown);
   spendable.sort((a, b) => a.value - b.value || (a.txid < b.txid ? -1 : a.txid > b.txid ? 1 : a.vout - b.vout));
   const need = amountSat + feeSat;
@@ -373,7 +397,14 @@ export function buildRuneSplitTx({ network, seed, runeUtxo, feeUtxo, toAddress, 
   if ((runeUtxo.inscriptions || []).length) {
     throw new Error('Refusing to split a UTXO that also holds an inscription — move it with ord, not this helper');
   }
-  const locked = new Set((protectedOutpoints instanceof Set ? [...protectedOutpoints] : protectedOutpoints || []).map((k) => String(k)));
+  // M-2: the fee UTXO is refused when it is protected by EITHER source —
+  // the caller-passed list OR the `protected === true` flag on the fee
+  // UTXO object itself — so a caller that forgets the list still cannot
+  // burn a protected UTXO as a fee input.
+  if (feeUtxo.protected === true) {
+    throw new Error('Fee UTXO is protected — a split must pay its fee from ordinary funds');
+  }
+  const locked = lockedOutpoints([feeUtxo], protectedOutpoints);
   if (locked.has(outpointKey(feeUtxo.txid, feeUtxo.vout))) {
     throw new Error('Fee UTXO is protected — a split must pay its fee from ordinary funds');
   }
@@ -464,7 +495,10 @@ export function buildPsbt({ network, seed, utxos, toAddress, amountSat, feeSat, 
   const changeSat = total - amountSat - feeSat;
   if (changeSat < 0) throw new Error(`Insufficient funds: have ${total}, need ${amountSat + feeSat}`);
   if (changeSat > 0 && changeSat < 546) throw new Error('Change would be dust — raise the amount or fee');
-  const { locked, allowed } = psbtLockedSets(protectedOutpoints, allowProtectedOutpoints);
+  // M-2: same two-source protection as buildSignedTx — the caller list
+  // AND any `protected === true` flag on the UTXO objects themselves.
+  const locked = lockedOutpoints(utxos, protectedOutpoints);
+  const allowed = new Set((allowProtectedOutpoints instanceof Set ? [...allowProtectedOutpoints] : allowProtectedOutpoints || []).map((k) => String(k)));
   for (const u of utxos) {
     const k = outpointKey(u.txid, u.vout);
     if (locked.has(k) && !allowed.has(k)) {

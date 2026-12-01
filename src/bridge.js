@@ -19,10 +19,14 @@
 // Endpoints (POST JSON): /api/status /api/balance /api/utxos /api/broadcast
 //                        /api/history /api/runes /api/peers /api/feerate
 //                        /api/psbt-validate /api/contributor
+//                        /api/inscriptions /api/inscription-content
 import http from 'node:http';
 import fs from 'node:fs';
 import crypto from 'node:crypto';
-import { isValidAddress, NETWORKS, validatePsbt } from './core.js';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { isValidAddress, NETWORKS, validatePsbt, coercePsbt, outpointKey } from './core.js';
+import { parseInscriptionMeta, validateInscriptionId, MAX_PREVIEW_BYTES } from './inscriptions.js';
 
 const PORT = process.env.BRIDGE_PORT || 8787;
 
@@ -113,16 +117,53 @@ function validateHex(hex) {
   return hex;
 }
 
+const MAX_OUTPOINTS = 1000; // M-3: cap on caller-supplied protected lists
+function validateOutpointList(list) {
+  if (list === undefined || list === null) return new Set();
+  if (!Array.isArray(list)) throw new Error('protectedOutpoints must be an array');
+  if (list.length > MAX_OUTPOINTS) throw new Error(`protectedOutpoints too large (max ${MAX_OUTPOINTS})`);
+  const set = new Set();
+  for (const entry of list) {
+    if (typeof entry !== 'string' || !/^[0-9a-fA-F]{64}:\d+$/.test(entry)) {
+      throw new Error('protectedOutpoints entries must be "txid:vout" strings');
+    }
+    set.add(entry.toLowerCase());
+  }
+  return set;
+}
+
 const HOME = process.env.HOME || '/home/hatch';
 export const NODES = {
   kat: {
-    label: 'KAT', rpcPort: 19446,
+    label: 'KAT', rpcPort: Number(process.env.KAT_RPC_PORT || 19446),
     datadir: process.env.KAT_DATADIR || `${HOME}/workspace/rtbnxh-chain/build/regtest-wallet-kat`,
   },
   btc: {
-    label: 'BTC', rpcPort: 18443,
+    label: 'BTC', rpcPort: Number(process.env.BTC_RPC_PORT || 18443),
     datadir: process.env.BTC_DATADIR || `${HOME}/workspace/kat-wallet/tools/btc-regtest`,
   },
+};
+
+// M-1: the bridge also serves the wallet app itself over HTTP, so the CSP
+// can be delivered as a real header — `frame-ancestors` is ignored when
+// delivered via a <meta> tag, so the meta tag alone cannot stop framing.
+// This header is the same CSP as the meta tag in app/index.html (with the
+// connect-src ports matching THIS bridge's port). Static files are public
+// — they contain no keys or tokens — so the Host and Origin gates still
+// apply but no bridge token is needed to fetch them. The fixed file map
+// below is the whole surface: no directory listing, no path traversal.
+// When the app is opened from disk instead, the frame-buster in app/app.js
+// is the protection (no server, no header possible there).
+const APP_CSP = `default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' blob:; frame-src 'self' blob:; connect-src http://127.0.0.1:${PORT} http://localhost:${PORT}; font-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`;
+const APP_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'app');
+const ASSETS_DIR = path.resolve(APP_DIR, '..', 'assets');
+const STATIC_FILES = {
+  '/': { file: path.join(APP_DIR, 'index.html'), type: 'text/html; charset=utf-8', csp: true },
+  '/index.html': { file: path.join(APP_DIR, 'index.html'), type: 'text/html; charset=utf-8', csp: true },
+  '/bundle.js': { file: path.join(APP_DIR, 'bundle.js'), type: 'application/javascript; charset=utf-8' },
+  '/styles.css': { file: path.join(APP_DIR, 'styles.css'), type: 'text/css; charset=utf-8' },
+  '/assets/kat-emblem.png': { file: path.join(ASSETS_DIR, 'kat-emblem.png'), type: 'image/png' },
+  '/assets/kat-wordmark.jpg': { file: path.join(ASSETS_DIR, 'kat-wordmark.jpg'), type: 'image/jpeg' },
 };
 
 function rpc(chain, method, params = [], wallet = null) {
@@ -171,6 +212,32 @@ async function ordJson(path) {
   const res = await fetch(`${ORD.httpUrl}${path}`, { headers: { Accept: 'application/json' } });
   if (!res.ok) throw new Error(`ord ${path}: HTTP ${res.status}`);
   return res.json();
+}
+
+// Raw ord bytes with a hard cap: the response is streamed and aborted
+// the moment it exceeds maxBytes, so a huge inscription cannot OOM the
+// bridge (ord's own decompression is bounded per ORD-02; this is defence
+// in depth on top of it).
+async function ordBytes(path, maxBytes) {
+  const res = await fetch(`${ORD.httpUrl}${path}`, { signal: AbortSignal.timeout(30_000) });
+  if (!res.ok) throw new Error(`ord ${path}: HTTP ${res.status}`);
+  const reader = res.body.getReader();
+  const chunks = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.length;
+    if (total > maxBytes) {
+      try { await reader.cancel(); } catch { /* already closed */ }
+      throw new Error(`ord ${path}: content exceeds ${maxBytes} bytes`);
+    }
+    chunks.push(value);
+  }
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const c of chunks) { out.set(c, off); off += c.length; }
+  return out;
 }
 
 // Sum two rune amounts (divisibility-0 integers via BigInt; decimal fallback).
@@ -335,7 +402,7 @@ const routes = {
     return { chain, feerateSatVb: 2, source: 'fallback', confTarget: 6, note: 'estimatesmartfee unavailable on this regtest node — using the 2 sat/vB floor' };
   },
 
-  '/api/psbt-validate': async ({ chain, psbt }) => {
+  '/api/psbt-validate': async ({ chain, psbt, protectedOutpoints: callerProtected }) => {
     // Validate a PSBT against the LOCAL node, not just in-process:
     // structure + signatures via core.validatePsbt (bitcoinjs-lib), then
     // Core's decodepsbt as a cross-check, and — when the PSBT is fully
@@ -346,13 +413,55 @@ const routes = {
     // spendable. A structurally unsafe PSBT (bad signature, protected
     // input, dust, negative fee) is refused with an error, never a
     // "valid: false" shrug — the caller must not proceed on it.
+    // M-3: the protected-input refusal is now ENFORCED, not just
+    // advertised. The protected outpoint set is derived server-side from
+    // the local ord index (KAT): every PSBT input is looked up at
+    // /output/<txid>:<vout>, and any input holding an inscription or a
+    // Rune is refused — even when the caller did not name it. A caller
+    // may ALSO supply protectedOutpoints (validated above); the two sets
+    // are unioned. When the ord index cannot answer (KAT), validation
+    // is REFUSED — fail closed, never a silent pass. BTC has no ord
+    // index on regtest, so its protection can only come from the caller;
+    // without one the response says protectionVerified: false and the
+    // caller must NOT treat the verdict as protection-checked.
     validateChain(chain);
     if (typeof psbt !== 'string' || !psbt) throw new Error('psbt (base64) is required');
     if (psbt.length > MAX_HEX_CHARS) throw new Error('PSBT too large');
     if (!/^[A-Za-z0-9+/=_-]+$/.test(psbt)) throw new Error('psbt must be base64');
     const net = networkFor(chain);
-    const report = validatePsbt(psbt, { network: net });
-    const out = { chain, valid: true, ...report };
+    const callerSet = validateOutpointList(callerProtected);
+    const protectedSet = new Set(callerSet);
+    let protectionVerified = false;
+    let protectionSource = callerSet.size ? 'caller' : 'none';
+    if (chain === 'kat') {
+      // M-3: derive protection from the ord index, per input. The PSBT
+      // is decoded in-process (no node call) to get its input outpoints.
+      const decoded = coercePsbt(psbt, net);
+      const inputKeys = decoded.txInputs.map((inp) =>
+        outpointKey(Buffer.from(inp.hash).reverse().toString('hex'), inp.index));
+      try {
+        await ordJson('/rune/1:0'); // liveness probe
+      } catch (e) {
+        throw new Error('ord index unreachable — cannot verify protected inputs; PSBT validation refused: ' + e.message);
+      }
+      for (const key of inputKeys) {
+        let info = null;
+        try { info = await ordJson(`/output/${key}`); } catch (e) {
+          throw new Error(`ord index could not answer for PSBT input ${key} — cannot verify protection; PSBT validation refused: ${e.message}`);
+        }
+        const ins = info?.inscriptions || [];
+        const runes = info?.runes || {};
+        const runeNames = Array.isArray(runes) ? runes.map((r) => r.spaced_rune || r.name) : Object.keys(runes);
+        if (ins.length > 0 || runeNames.length > 0) protectedSet.add(key);
+      }
+      protectionVerified = true;
+      protectionSource = callerSet.size ? 'ord+caller' : 'ord';
+    }
+    const report = validatePsbt(psbt, { network: net, protectedOutpoints: [...protectedSet] });
+    const out = { chain, valid: true, protectionVerified, protectionSource, ...report };
+    if (!protectionVerified) {
+      out.protectionNote = 'no ord index for this chain on regtest — protection was NOT verified server-side; pass protectedOutpoints or treat this verdict as structure-only';
+    }
     // Node cross-check: decodepsbt must agree on the shape.
     const nodeDecoded = await rpc(chain, 'decodepsbt', [psbt]);
     out.node = {
@@ -440,6 +549,71 @@ const routes = {
     }
   },
 
+  '/api/inscriptions': async ({ chain, addresses, address }) => {
+    // The wallet's own inscriptions, from the local ord index (KAT only).
+    // For each requested address: ord's address index lists its inscription
+    // ids, then /inscription/<id> gives the metadata (content type,
+    // length, genesis height, owner address, satpoint). Two guards before
+    // an entry is listed: the metadata's owner address must be one of the
+    // requested addresses (ord's index can lag a move), and the outpoint
+    // must still be unspent (a spent outpoint means the inscription moved).
+    // If ord is down this answers {connected:false} honestly — never an
+    // invented list. Only KAT has an ord index on regtest.
+    validateChain(chain);
+    if (chain !== 'kat') {
+      return { chain, connected: false, reason: 'no ord index for this chain on regtest', inscriptions: [] };
+    }
+    const list = validateAddressList(chain, (addresses && addresses.length ? addresses : address ? [address] : []))
+      .map((a) => (typeof a === 'string' ? a : a.address));
+    const wanted = new Set(list);
+    try {
+      await ordJson('/rune/1:0'); // liveness probe
+      const entries = [];
+      for (const addr of list) {
+        const info = await ordJson(`/address/${encodeURIComponent(addr)}`);
+        for (const id of info.inscriptions || []) {
+          const meta = await ordJson(`/inscription/${encodeURIComponent(id)}`);
+          const entry = parseInscriptionMeta(meta);
+          if (!wanted.has(entry.address)) continue;
+          const out = await ordJson(`/output/${entry.outpoint}`);
+          if (out?.spent) continue;
+          entries.push(entry);
+        }
+      }
+      return { chain, connected: true, inscriptions: entries };
+    } catch (e) {
+      return { chain, connected: false, reason: 'ord index unreachable: ' + e.message, inscriptions: [] };
+    }
+  },
+
+  '/api/inscription-content': async ({ id }) => {
+    // Proxied inscription content (the wallet page cannot reach ord's
+    // port directly). POST + token-gated like every /api route — an
+    // <img>/<iframe> src could not carry the token, so content is fetched
+    // by the app via this route and rendered from a blob URL. The metadata
+    // is read first: the declared length is capped (no fetch at all over
+    // the cap) and the fetched bytes must match it exactly. The content
+    // type returned is ord's verified effective type. The response is
+    // base64 in JSON — the app renders it only per previewKind
+    // (image <img>, text as textContent, HTML/SVG in a sandboxed iframe,
+    // anything else metadata-only). The bridge itself never executes it.
+    const cleanId = validateInscriptionId(id);
+    const entry = parseInscriptionMeta(await ordJson(`/inscription/${encodeURIComponent(cleanId)}`));
+    if (entry.contentLength > MAX_PREVIEW_BYTES) {
+      throw new Error(`inscription content too large to proxy (${entry.contentLength} bytes, max ${MAX_PREVIEW_BYTES})`);
+    }
+    const bytes = await ordBytes(`/content/${encodeURIComponent(cleanId)}`, MAX_PREVIEW_BYTES);
+    if (bytes.length !== entry.contentLength) {
+      throw new Error(`inscription content length mismatch: ord declared ${entry.contentLength} bytes, fetched ${bytes.length}`);
+    }
+    return {
+      id: cleanId,
+      contentType: entry.effectiveContentType || entry.contentType,
+      contentLength: bytes.length,
+      dataBase64: Buffer.from(bytes).toString('base64'),
+    };
+  },
+
   '/api/peers': async ({ chain }) => {
     validateChain(chain);
     const peers = await rpc(chain, 'getpeerinfo');
@@ -520,6 +694,25 @@ const server = http.createServer(async (req, res) => {
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Bridge-Token');
   res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
   if (req.method === 'OPTIONS') { res.writeHead(204); res.end(); return; }
+  // M-1: serve the wallet app over HTTP (GET only, fixed file map — no
+  // path traversal possible). The HTML response carries the CSP as a real
+  // header so frame-ancestors 'none' is actually enforced. Static files
+  // are public, so no bridge token is needed here (the Host/Origin gates
+  // above still apply); the token is required only on /api routes.
+  if (req.method === 'GET') {
+    const entry = STATIC_FILES[req.url];
+    if (!entry) { sendJson(404, { error: 'not found' }); return; }
+    try {
+      const bytes = fs.readFileSync(entry.file);
+      const headers = { 'Content-Type': entry.type, 'X-Content-Type-Options': 'nosniff' };
+      if (entry.csp) headers['Content-Security-Policy'] = APP_CSP;
+      res.writeHead(200, headers);
+      res.end(bytes);
+    } catch (e) {
+      sendJson(500, { error: 'could not read app file: ' + e.message });
+    }
+    return;
+  }
   if (req.method !== 'POST' || !routes[req.url]) { sendJson(404, { error: 'not found' }); return; }
   // Per-launch token: required on every API route, no exceptions.
   if (req.headers['x-bridge-token'] !== BRIDGE_TOKEN) {
