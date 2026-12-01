@@ -547,7 +547,7 @@
             case "hex":
               return len >>> 1;
             case "base64":
-              return base64ToBytes(string2).length;
+              return base64ToBytes2(string2).length;
             default:
               if (loweredCase) {
                 return mustMatch ? -1 : utf8ToBytes2(string2).length;
@@ -852,7 +852,7 @@
         return blitBuffer(asciiToBytes(string2), buf, offset, length2);
       }
       function base64Write(buf, string2, offset, length2) {
-        return blitBuffer(base64ToBytes(string2), buf, offset, length2);
+        return blitBuffer(base64ToBytes2(string2), buf, offset, length2);
       }
       function ucs2Write(buf, string2, offset, length2) {
         return blitBuffer(utf16leToBytes(string2, buf.length - offset), buf, offset, length2);
@@ -1772,7 +1772,7 @@
         }
         return byteArray;
       }
-      function base64ToBytes(str) {
+      function base64ToBytes2(str) {
         return base64.toByteArray(base64clean(str));
       }
       function blitBuffer(src, dst, offset, length2) {
@@ -33882,8 +33882,8 @@
       pubKeyHash: 75,
       scriptHash: 63,
       wif: 203,
-      coinType: 314,
-      slip44Note: "PLACEHOLDER \u2014 see WALLET-PLAN.md \xA76 Q1"
+      coinType: 3001,
+      slip44Note: "SLIP-0044 3001, settled 2026-12-01 \u2014 verified free in the registry that day"
     },
     katTest: {
       label: "KAT",
@@ -33895,8 +33895,8 @@
       pubKeyHash: 109,
       scriptHash: 198,
       wif: 241,
-      coinType: 314,
-      slip44Note: "PLACEHOLDER \u2014 see WALLET-PLAN.md \xA76 Q1"
+      coinType: 3001,
+      slip44Note: "SLIP-0044 3001, settled 2026-12-01 \u2014 verified free in the registry that day"
     },
     katRegtest: {
       label: "KAT",
@@ -33908,8 +33908,8 @@
       pubKeyHash: 111,
       scriptHash: 196,
       wif: 239,
-      coinType: 314,
-      slip44Note: "PLACEHOLDER \u2014 see WALLET-PLAN.md \xA76 Q1"
+      coinType: 3001,
+      slip44Note: "SLIP-0044 3001, settled 2026-12-01 \u2014 verified free in the registry that day"
     },
     btcMain: {
       label: "BTC",
@@ -34075,6 +34075,13 @@
   function outpointKey(txid, vout) {
     return `${txid}:${vout}`;
   }
+  function lockedOutpoints(utxos, protectedOutpoints) {
+    const locked = new Set((protectedOutpoints instanceof Set ? [...protectedOutpoints] : protectedOutpoints || []).map((k) => String(k)));
+    for (const u of utxos || []) {
+      if (u && u.protected === true) locked.add(outpointKey(u.txid, u.vout));
+    }
+    return locked;
+  }
   function checkProtectionGate(chain2, protectedKnown, protectedReason = "") {
     if (!protectedKnown) {
       throw new Error(
@@ -34083,7 +34090,7 @@
     }
   }
   function selectSpendableUtxos(utxos, amountSat, feeSat, protectedOutpoints = []) {
-    const locked = new Set((protectedOutpoints instanceof Set ? [...protectedOutpoints] : protectedOutpoints || []).map((k) => String(k)));
+    const locked = lockedOutpoints(utxos, protectedOutpoints);
     const spendable = utxos.filter((u) => !locked.has(outpointKey(u.txid, u.vout)) && !u.protectionUnknown);
     spendable.sort((a, b) => a.value - b.value || (a.txid < b.txid ? -1 : a.txid > b.txid ? 1 : a.vout - b.vout));
     const need = amountSat + feeSat;
@@ -34133,7 +34140,8 @@
     const changeSat = total - amountSat - feeSat;
     if (changeSat < 0) throw new Error(`Insufficient funds: have ${total}, need ${amountSat + feeSat}`);
     if (changeSat > 0 && changeSat < 546) throw new Error("Change would be dust \u2014 raise the amount or fee");
-    const { locked, allowed } = psbtLockedSets(protectedOutpoints, allowProtectedOutpoints);
+    const locked = lockedOutpoints(utxos, protectedOutpoints);
+    const allowed = new Set((allowProtectedOutpoints instanceof Set ? [...allowProtectedOutpoints] : allowProtectedOutpoints || []).map((k) => String(k)));
     for (const u of utxos) {
       const k = outpointKey(u.txid, u.vout);
       if (locked.has(k) && !allowed.has(k)) {
@@ -34303,8 +34311,144 @@
     return { entries, lastReceiveIndex, lastChangeIndex };
   }
 
+  // src/inscriptions.js
+  var MAX_PREVIEW_BYTES = 1e6;
+  var MAX_ADDRESSES = 500;
+  var INSCRIPTION_ID_RE = /^[0-9a-f]{64}i\d+$/;
+  function validateInscriptionId(id) {
+    if (typeof id !== "string" || !INSCRIPTION_ID_RE.test(id)) {
+      throw new Error("invalid inscription id: " + String(id));
+    }
+    return id;
+  }
+  function bareContentType(contentType) {
+    if (typeof contentType !== "string") throw new Error("content type must be a string");
+    const bare = contentType.split(";")[0].trim().toLowerCase();
+    if (!/^[a-z0-9][a-z0-9!#$&^_.+-]*\/[a-z0-9][a-z0-9!#$&^_.+-]*$/.test(bare)) {
+      throw new Error("invalid content type: " + String(contentType));
+    }
+    return bare;
+  }
+  var PREVIEW_IMAGE_TYPES = /* @__PURE__ */ new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
+  var PREVIEW_HTML_TYPES = /* @__PURE__ */ new Set(["image/svg+xml", "text/html"]);
+  var PREVIEW_TEXT_TYPES = /* @__PURE__ */ new Set(["text/plain"]);
+  function previewKind(contentType) {
+    const bare = bareContentType(contentType);
+    if (PREVIEW_IMAGE_TYPES.has(bare)) return "image";
+    if (PREVIEW_HTML_TYPES.has(bare)) return "html";
+    if (PREVIEW_TEXT_TYPES.has(bare)) return "text";
+    return "none";
+  }
+  function requireNonNegInt(value2, field) {
+    if (!Number.isInteger(value2) || value2 < 0) {
+      throw new Error(`inscription ${field} must be a non-negative integer, got: ${String(value2)}`);
+    }
+    return value2;
+  }
+  function parseInscriptionEntry(entry) {
+    if (entry === null || typeof entry !== "object" || Array.isArray(entry)) {
+      throw new Error("inscription entry must be an object");
+    }
+    const id = validateInscriptionId(entry.id);
+    const contentType = bareContentType(entry.contentType);
+    const effectiveContentType = entry.effectiveContentType == null ? null : bareContentType(entry.effectiveContentType);
+    const contentLength = requireNonNegInt(entry.contentLength, "contentLength");
+    const height = requireNonNegInt(entry.height, "height");
+    if (typeof entry.address !== "string" || entry.address.length === 0 || entry.address.length > 128) {
+      throw new Error("inscription address must be a non-empty string (max 128 chars)");
+    }
+    if (typeof entry.outpoint !== "string" || !/^[0-9a-f]{64}:\d+$/.test(entry.outpoint)) {
+      throw new Error("invalid inscription outpoint: " + String(entry.outpoint));
+    }
+    const valueSat = requireNonNegInt(entry.valueSat, "valueSat");
+    const number2 = requireNonNegInt(entry.number, "number");
+    const rune = entry.rune == null ? null : String(entry.rune);
+    return { id, contentType, effectiveContentType, contentLength, height, address: entry.address, outpoint: entry.outpoint, valueSat, number: number2, rune };
+  }
+  function previewContentType(entry) {
+    return entry.effectiveContentType || entry.contentType;
+  }
+  function inscriptionsRequestBody(addresses) {
+    if (!Array.isArray(addresses) || addresses.length === 0) {
+      throw new Error("addresses must be a non-empty array");
+    }
+    if (addresses.length > MAX_ADDRESSES) {
+      throw new Error(`addresses array too large (max ${MAX_ADDRESSES})`);
+    }
+    for (const a of addresses) {
+      if (typeof a !== "string" || a.length === 0) throw new Error("addresses must be strings");
+    }
+    return { chain: "kat", addresses };
+  }
+  function sortInscriptions(entries) {
+    return [...entries].sort((a, b) => b.height - a.height || b.number - a.number || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  }
+  function dedupeInscriptions(entries) {
+    const seen = /* @__PURE__ */ new Set();
+    return entries.filter((e) => {
+      if (seen.has(e.id)) return false;
+      seen.add(e.id);
+      return true;
+    });
+  }
+  async function fetchInscriptions(bridgeCall, addresses) {
+    const res = await bridgeCall("/api/inscriptions", inscriptionsRequestBody(addresses));
+    if (res === null || typeof res !== "object" || Array.isArray(res)) {
+      throw new Error("malformed /api/inscriptions response: expected an object");
+    }
+    if (res.connected === false) {
+      return { connected: false, reason: String(res.reason || "ord index not connected"), inscriptions: [] };
+    }
+    if (res.connected !== true) {
+      throw new Error("malformed /api/inscriptions response: connected must be true or false");
+    }
+    if (!Array.isArray(res.inscriptions)) {
+      throw new Error("malformed /api/inscriptions response: inscriptions must be an array");
+    }
+    const parsed = dedupeInscriptions(res.inscriptions.map(parseInscriptionEntry));
+    return { connected: true, reason: null, inscriptions: sortInscriptions(parsed) };
+  }
+  var B64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  function base64ToBytes(b643) {
+    if (typeof b643 !== "string" || b643.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(b643)) {
+      throw new Error("invalid base64 data");
+    }
+    const bytes = [];
+    for (let i = 0; i < b643.length; i += 4) {
+      const vals = [...b643.slice(i, i + 4)].map((c) => c === "=" ? -1 : B64_ALPHABET.indexOf(c));
+      if (vals[0] < 0 || vals[1] < 0 || vals[2] < -1 || vals[3] < -1) throw new Error("invalid base64 data");
+      if (vals[2] === -1 && vals[3] !== -1) throw new Error("invalid base64 padding");
+      const n = vals[0] << 18 | vals[1] << 12 | (vals[2] < 0 ? 0 : vals[2]) << 6 | (vals[3] < 0 ? 0 : vals[3]);
+      bytes.push(n >> 16 & 255);
+      if (vals[2] >= 0) bytes.push(n >> 8 & 255);
+      if (vals[3] >= 0) bytes.push(n & 255);
+    }
+    return new Uint8Array(bytes);
+  }
+  async function fetchInscriptionContent(bridgeCall, id) {
+    validateInscriptionId(id);
+    const res = await bridgeCall("/api/inscription-content", { id });
+    if (res === null || typeof res !== "object" || Array.isArray(res)) {
+      throw new Error("malformed /api/inscription-content response: expected an object");
+    }
+    const contentType = bareContentType(res.contentType);
+    const contentLength = requireNonNegInt(res.contentLength, "contentLength");
+    if (contentLength > MAX_PREVIEW_BYTES) {
+      throw new Error(`inscription content too large to preview (${contentLength} bytes, max ${MAX_PREVIEW_BYTES})`);
+    }
+    const bytes = base64ToBytes(res.dataBase64);
+    if (bytes.length !== contentLength) {
+      throw new Error(`inscription content length mismatch: declared ${contentLength} bytes, decoded ${bytes.length}`);
+    }
+    return { id, contentType, contentLength, dataBase64: res.dataBase64, bytes };
+  }
+
   // app/app.js
   globalThis.Buffer = import_buffer.Buffer;
+  if (typeof window !== "undefined" && window.top !== window.self) {
+    document.body.innerHTML = "";
+    throw new Error("KAT Wallet refuses to run inside a frame");
+  }
   var BRIDGE = "http://127.0.0.1:8787";
   var VAULT_KEY = "kat-wallet-vault-v1";
   var ADDR_STATE_KEY = "kat-wallet-addr-state-v1";
@@ -34577,14 +34721,15 @@
     refreshAll();
   }
   function setTab(name) {
-    for (const t of ["receive", "send", "history", "runes"]) {
+    for (const t of ["receive", "send", "history", "runes", "inscriptions"]) {
       $("tab-" + t).classList.toggle("on", t === name);
       $("pane-" + t).classList.toggle("hidden", t !== name);
     }
     if (name === "history") refreshHistory();
     if (name === "runes") refreshRunes();
+    if (name === "inscriptions") refreshInscriptions();
   }
-  for (const t of ["receive", "send", "history", "runes"]) $("tab-" + t).onclick = () => setTab(t);
+  for (const t of ["receive", "send", "history", "runes", "inscriptions"]) $("tab-" + t).onclick = () => setTab(t);
   function setChain(kind, chain2) {
     if (kind === "send") {
       sendChain = chain2;
@@ -34735,6 +34880,69 @@
       list.innerHTML = `<p class="sub">Runes unavailable: ${escapeHtml(e.message)}</p>`;
     }
   }
+  async function refreshInscriptions() {
+    const list = $("inscriptions-list");
+    const detail = $("inscription-detail");
+    detail.classList.add("hidden");
+    detail.innerHTML = "";
+    list.innerHTML = '<p class="sub">Loading\u2026</p>';
+    try {
+      const addrs = (await discoverAddresses("kat")).entries.map((a) => a.address);
+      const r = await fetchInscriptions(bridge, addrs);
+      if (!r.connected) {
+        list.innerHTML = `<div class="note"><b>Not connected yet.</b> ${escapeHtml(r.reason || "ord index not connected.")} Inscriptions need the ord index \u2014 this tab shows nothing until it is live. No inscription here is real until then, and none is invented.</div>`;
+        return;
+      }
+      if (!r.inscriptions.length) {
+        list.innerHTML = '<p class="sub">No inscriptions in this wallet yet.</p>';
+        return;
+      }
+      list.innerHTML = r.inscriptions.map((e) => `<div class="tx insc" data-insc="${escapeHtml(e.id)}" tabindex="0"><div class="mono">${escapeHtml(e.id)}</div><div class="sub">${escapeHtml(e.contentType)} \xB7 ${e.contentLength} bytes \xB7 block ${e.height} \xB7 at ${escapeHtml(e.address)}</div><div class="sub">\u{1F512} Protected \u2014 locked, never spent as ordinary funds</div></div>`).join("");
+      list.querySelectorAll("[data-insc]").forEach((el) => {
+        el.onclick = () => showInscriptionDetail(r.inscriptions.find((x) => x.id === el.dataset.insc));
+      });
+    } catch (e) {
+      list.innerHTML = `<p class="sub">Inscriptions unavailable: ${escapeHtml(e.message)}</p>`;
+    }
+  }
+  async function showInscriptionDetail(e) {
+    const detail = $("inscription-detail");
+    detail.classList.remove("hidden");
+    const kind = previewKind(previewContentType(e));
+    detail.innerHTML = `<h3>Inscription</h3><div class="mono">${escapeHtml(e.id)}</div><div class="sub">Type: ${escapeHtml(e.contentType)} \xB7 ${e.contentLength} bytes \xB7 Block ${e.height} \xB7 Inscription #${e.number}</div><div class="sub">Owner: ${escapeHtml(e.address)}</div><div class="sub">Outpoint: ${escapeHtml(e.outpoint)} \xB7 Value: ${fmt(e.valueSat)} KAT${e.rune ? " \xB7 Rune: " + escapeHtml(e.rune) : ""}</div><div class="sub">\u{1F512} Protected \u2014 this output is locked. Ordinary sends never spend it.</div><div id="insc-preview"><p class="sub">Loading preview\u2026</p></div>`;
+    const prev = $("insc-preview");
+    if (kind === "none") {
+      prev.innerHTML = `<p class="sub">No preview for this content type (${escapeHtml(previewContentType(e))}).</p>`;
+      return;
+    }
+    try {
+      const c = await fetchInscriptionContent(bridge, e.id);
+      const blob = new Blob([c.bytes], { type: c.contentType });
+      const url = URL.createObjectURL(blob);
+      prev.innerHTML = "";
+      if (kind === "image") {
+        const img = document.createElement("img");
+        img.src = url;
+        img.alt = "Inscription preview";
+        img.style.maxWidth = "100%";
+        prev.appendChild(img);
+      } else if (kind === "text") {
+        const pre = document.createElement("pre");
+        pre.textContent = new TextDecoder("utf-8", { fatal: true }).decode(c.bytes);
+        prev.appendChild(pre);
+      } else {
+        const f = document.createElement("iframe");
+        f.setAttribute("sandbox", "");
+        f.src = url;
+        f.style.width = "100%";
+        f.style.height = "300px";
+        f.style.border = "1px solid #343448";
+        prev.appendChild(f);
+      }
+    } catch (err) {
+      prev.innerHTML = `<p class="sub">Preview unavailable: ${escapeHtml(err.message)}</p>`;
+    }
+  }
   async function getFeeRateSatVb(chain2) {
     try {
       const r = await Promise.race([
@@ -34834,6 +35042,7 @@ Inputs: ${decoded.inputs} \xB7 Tx size: ${hex.length / 2} bytes (signed on this 
   $("btn-refresh").onclick = () => refreshAll();
   $("btn-refresh-history").onclick = () => refreshHistory();
   $("btn-refresh-runes").onclick = () => refreshRunes();
+  $("btn-refresh-inscriptions").onclick = () => refreshInscriptions();
   $("btn-kat-details").onclick = () => {
     $("kat-details").classList.toggle("hidden");
   };
