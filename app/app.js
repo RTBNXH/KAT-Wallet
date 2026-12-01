@@ -8,15 +8,20 @@ import { Buffer } from 'buffer';
 globalThis.Buffer = Buffer; // bitcoinjs-lib needs Buffer in the browser
 import {
   NETWORKS, generateMnemonic, validateMnemonic, mnemonicToSeed,
-  deriveTaproot, isValidAddress, encryptSeed, decryptSeed,
-  buildSignedTx, decodeTx, selectSpendableUtxos, outpointKey,
+  deriveTaproot, getChangeAddress, isValidAddress, encryptSeed, decryptSeed,
+  buildSignedTx, verifyTxAgainstIntent, estimateFeeSat,
+  checkProtectionGate, findUsedAddresses,
+  selectSpendableUtxos, outpointKey,
 } from '../src/core.js';
 
 const BRIDGE = 'http://127.0.0.1:8787';
 const VAULT_KEY = 'kat-wallet-vault-v1';
-const FEE_SAT = 1000;
-const SCAN_RECEIVE = 5; // receive indices scanned for balances/UTXOs
-const SCAN_CHANGE = 2;  // change indices scanned
+// RTW-05: plaintext address-usage state (see loadAddrState). localStorage
+// holds ONLY the encrypted vault plus these usage indices — never keys.
+const ADDR_STATE_KEY = 'kat-wallet-addr-state-v1';
+// RTW-07: no more fixed fee — the fee is estimated per send from the
+// node's fee rate and the transaction's size (see getFeeSatForSend).
+const FEE_RATE_FALLBACK_SAT_VB = 2;
 
 const $ = (id) => document.getElementById(id);
 const msg = $('msg');
@@ -30,11 +35,55 @@ let mnemonic = null; // in-memory only while unlocked; cleared on lock
 let seed = null;
 let sendChain = 'kat';
 let recvChain = 'kat';
-let recvIndex = { kat: 0, btc: 0 };
+// RTW-05: last-used receive index + next change index per chain, restored
+// from plaintext localStorage state (usage indices only — no keys).
+function loadAddrState() {
+  try { return JSON.parse(localStorage.getItem(ADDR_STATE_KEY) || '{}'); } catch { return {}; }
+}
+function saveAddrState(state) {
+  try { localStorage.setItem(ADDR_STATE_KEY, JSON.stringify(state)); } catch { /* storage unavailable — indices stay in memory */ }
+}
+let addrState = loadAddrState();
+let recvIndex = { kat: addrState.kat?.recv ?? 0, btc: addrState.btc?.recv ?? 0 };
+let nextChangeIndex = { kat: addrState.kat?.nextChange ?? 0, btc: addrState.btc?.nextChange ?? 0 };
+function persistAddrState() {
+  addrState = {
+    kat: { recv: recvIndex.kat, nextChange: nextChangeIndex.kat },
+    btc: { recv: recvIndex.btc, nextChange: nextChangeIndex.btc },
+  };
+  saveAddrState(addrState);
+}
 let pendingSend = null;
 
+// RTW-04: per-launch bridge token. Prompted once per session, kept in
+// memory only — never written to localStorage or disk. The test harness
+// injects it via window.__BRIDGE_TOKEN__ (dev/test only).
+let bridgeToken = null;
+function getBridgeToken() {
+  if (bridgeToken) return bridgeToken;
+  if (typeof window !== 'undefined' && window.__BRIDGE_TOKEN__) {
+    bridgeToken = String(window.__BRIDGE_TOKEN__);
+    return bridgeToken;
+  }
+  return null;
+}
+function promptBridgeToken() {
+  try {
+    const t = window.prompt('Bridge token (printed in the bridge console when it started):');
+    if (t && t.trim()) bridgeToken = t.trim();
+  } catch { /* prompt unavailable (e.g. jsdom) — the test hook above is the way in */ }
+  return bridgeToken;
+}
+
 async function bridge(path, body) {
-  const res = await fetch(BRIDGE + path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  if (!getBridgeToken()) promptBridgeToken();
+  const headers = { 'Content-Type': 'application/json' };
+  if (bridgeToken) headers['X-Bridge-Token'] = bridgeToken;
+  const res = await fetch(BRIDGE + path, { method: 'POST', headers, body: JSON.stringify(body) });
+  if (res.status === 401) {
+    bridgeToken = null; // rejected token is dropped — the next call re-prompts
+    throw new Error('Bridge token rejected — restart the bridge and paste the new token from its console.');
+  }
   const j = await res.json();
   if (j.error) throw new Error(`Bridge ${path}: ${j.error}`);
   return j;
@@ -47,9 +96,33 @@ function showScreen(name) {
   clearMsg();
 }
 function hasVault() { try { return !!localStorage.getItem(VAULT_KEY); } catch { return false; } }
-function lock() {
+
+// RTW-01: clear every trace of the recovery phrase and send state from the
+// DOM and from memory. Called on lock, wipe, logout, and account
+// transitions — hiding a panel is not clearing it: the words are removed
+// from innerHTML, the inputs are emptied, and the seed Buffer's bytes are
+// zeroed (fill(0)) before the reference is dropped. (JS strings such as
+// the mnemonic itself are immutable and cannot be zeroed — the variable is
+// dropped and the value becomes garbage-collectable; that limit is inherent
+// to the language, not a gap in this function.)
+function clearSensitiveUI() {
+  draftMnemonic = null;
+  if (seed) { try { seed.fill(0); } catch { /* non-Buffer seed — drop the reference */ } }
   mnemonic = null; seed = null; pendingSend = null;
-  $('unlock-pass').value = '';
+  for (const id of ['words', 'seed-words']) { const el = $(id); if (el) el.innerHTML = ''; }
+  for (const id of ['restore-phrase', 'create-pass', 'create-pass2', 'restore-pass', 'unlock-pass', 'send-to', 'send-amount']) {
+    const el = $(id); if (el) el.value = '';
+  }
+  for (const id of ['words-box', 'seed-box', 'send-review', 'create-box', 'restore-box']) {
+    const el = $(id); if (el) el.classList.add('hidden');
+  }
+  const sr = $('send-result'); if (sr) sr.innerHTML = '';
+  const ss = $('send-summary'); if (ss) ss.textContent = '';
+  const wd = $('wrote-down'); if (wd) wd.checked = false;
+  const fb = $('btn-finish-create'); if (fb) fb.disabled = true;
+}
+function lock() {
+  clearSensitiveUI();
   showScreen('unlock');
 }
 
@@ -80,6 +153,10 @@ $('btn-finish-create').onclick = async () => {
     localStorage.setItem(VAULT_KEY, blob);
     mnemonic = draftMnemonic; draftMnemonic = null; seed = mnemonicToSeed(mnemonic);
     $('create-pass').value = ''; $('create-pass2').value = '';
+    // RTW-01: the words were shown once for write-down — once the wallet
+    // exists they must not linger in the DOM behind the setup screen.
+    $('words').innerHTML = ''; $('words-box').classList.add('hidden');
+    $('wrote-down').checked = false; $('btn-finish-create').disabled = true;
     enterMain();
     showOk('Wallet created. Your 12 words are locked on this device with your password.');
   } catch (e) { showErr('Could not create wallet: ' + e.message); }
@@ -154,33 +231,70 @@ $('send-btc').onclick = () => setChain('send', 'btc');
 $('recv-kat').onclick = () => setChain('recv', 'kat');
 $('recv-btc').onclick = () => setChain('recv', 'btc');
 
-function scanAddresses(chain) {
-  // [{ address, derivation }] for receive[0..4] + change[0..1]
-  const out = [];
-  for (let i = 0; i < SCAN_RECEIVE; i++) {
-    const d = { account: 0, change: 0, index: i };
-    out.push({ address: deriveTaproot(seed, net(chain), d).address, derivation: d });
+// RTW-05: gap-limit discovery (BIP44, 20 consecutive empty addresses).
+// Finds funds at any index, not just the first few, and restores the
+// last-used receive index after a reload. Results are cached per chain for
+// the session; pass force to re-scan (balances refresh does). The last-used
+// receive index is persisted (plaintext usage state — see ADDR_STATE_KEY).
+let discoveredCache = { kat: null, btc: null };
+let discoveredInflight = { kat: null, btc: null };
+async function discoverAddresses(chain, { force = false } = {}) {
+  // Serialise discoveries per chain. A force refresh must NEVER join an
+  // in-flight discovery started before the event it wants to see (e.g. the
+  // confirm handler's refresh, started before a block was mined): joining
+  // it would display the pre-mining balance and the fresh refresh would
+  // never run. So a force caller waits for the in-flight one to finish,
+  // then runs its OWN fresh discovery. A non-force caller may join the
+  // in-flight one (it only needs cached-ish data). This also stops
+  // duplicate ~45-call bursts from hitting the node at once.
+  for (;;) {
+    if (discoveredCache[chain] && !force) return discoveredCache[chain];
+    if (discoveredInflight[chain]) {
+      try { await discoveredInflight[chain]; } catch { /* fall through to a fresh attempt */ }
+      if (!force && discoveredCache[chain]) return discoveredCache[chain];
+      continue; // force, or no cache after a failed flight: loop and start fresh
+    }
+    break;
   }
-  for (let i = 0; i < SCAN_CHANGE; i++) {
-    const d = { account: 0, change: 1, index: i };
-    out.push({ address: deriveTaproot(seed, net(chain), d).address, derivation: d });
-  }
-  return out;
+  const p = (async () => {
+    const res = await findUsedAddresses({
+      deriveAddress: ({ change, index }) => deriveTaproot(seed, net(chain), { account: 0, change, index }).address,
+      checkBalance: async (address) => (await bridge('/api/balance', { chain, address })).confirmedSat,
+    });
+    if (res.lastReceiveIndex >= 0) {
+      recvIndex[chain] = Math.max(recvIndex[chain], res.lastReceiveIndex);
+      persistAddrState();
+    }
+    discoveredCache[chain] = res;
+    return res;
+  })();
+  discoveredInflight[chain] = p;
+  try { return await p; }
+  finally { if (discoveredInflight[chain] === p) discoveredInflight[chain] = null; }
 }
 
 async function refreshBalances() {
   for (const chain of ['kat', 'btc']) {
-    let total = 0; let failed = 0;
-    for (const a of scanAddresses(chain)) {
-      try { total += (await bridge('/api/balance', { chain, address: a.address })).confirmedSat; }
-      catch { failed++; }
+    // One retry per chain: a single transient bridge/node stall (observed
+    // after mining, while ord indexes the new block) must not leave a
+    // stale balance on screen when the next attempt succeeds.
+    let d = null;
+    let lastErr = null;
+    for (let attempt = 0; attempt < 2 && !d; attempt++) {
+      try {
+        d = await discoverAddresses(chain, { force: true });
+      } catch (e) {
+        lastErr = e;
+        if (attempt === 0) await new Promise((r) => setTimeout(r, 2000));
+      }
     }
-    // Never display a partial sum: if any address check failed, keep the
-    // old balance on screen and say so instead of showing a wrong number.
-    if (failed) {
-      $('sync-note').textContent = `Balance may be incomplete — ${failed} address check(s) failed on ${chain.toUpperCase()}. Tap Refresh to retry.`;
+    if (!d) {
+      // Never display a partial sum: if discovery failed, keep the old
+      // balance on screen and say so instead of showing a wrong number.
+      $('sync-note').textContent = `Balance may be incomplete — ${chain.toUpperCase()} discovery failed (${lastErr.message}). Tap Refresh to retry.`;
       continue;
     }
+    const total = d.entries.reduce((s, e) => s + e.balanceSat, 0);
     $('bal-' + chain).textContent = fmt(total);
   }
 }
@@ -204,7 +318,7 @@ function showRecvAddr() {
 $('btn-copy-addr').onclick = async () => {
   try { await navigator.clipboard.writeText($('recv-addr').textContent); showOk('Address copied.'); } catch { showErr('Copy failed — long-press the address to copy it.'); }
 };
-$('btn-new-addr').onclick = () => { recvIndex[recvChain]++; showRecvAddr(); };
+$('btn-new-addr').onclick = () => { recvIndex[recvChain]++; persistAddrState(); showRecvAddr(); };
 
 async function refreshHistory() {
   const list = $('history-list');
@@ -212,9 +326,9 @@ async function refreshHistory() {
   try {
     const all = [];
     for (const chain of ['kat', 'btc']) {
-      // Watch ALL scanned addresses (receive + change): a send's inputs live
-      // at receive[1+]/change, and a single-address watch would miss it.
-      const addrs = scanAddresses(chain).map((a) => a.address);
+      // Watch ALL discovered addresses (receive + change): a send's inputs
+      // live at receive[1+]/change, and a single-address watch would miss it.
+      const addrs = (await discoverAddresses(chain)).entries.map((a) => a.address);
       const h = await bridge('/api/history', { chain, addresses: addrs });
       for (const t of h.transactions) all.push({ ...t, chain });
     }
@@ -238,7 +352,7 @@ async function refreshRunes() {
   const list = $('runes-list');
   list.innerHTML = '<p class="sub">Loading…</p>';
   try {
-    const addrs = scanAddresses('kat').map((a) => a.address);
+    const addrs = (await discoverAddresses('kat')).entries.map((a) => a.address);
     const r = await bridge('/api/runes', { chain: 'kat', addresses: addrs });
     if (!r.connected) {
       list.innerHTML = `<div class="note"><b>Not connected yet.</b> ${escapeHtml(r.reason || 'ord index not connected.')} Rune balances need the ord index — this tab shows nothing until it is live. No balance here is real until then, and none is invented.</div>`;
@@ -259,6 +373,23 @@ async function refreshRunes() {
 }
 
 // ------------------------------------------------------------- send
+// RTW-07: fee from the node's rate + the transaction's size. The bridge
+// falls back to a 2 sat/vB floor when estimatesmartfee has no data
+// (normal on regtest); if the bridge itself is unreachable, use the floor
+// rather than refusing a send on a dev chain. The feerate fetch is raced
+// against a 5 s timeout: a stalled feerate must not block a send for tens
+// of seconds (observed once at ~25 s) when the documented floor exists.
+async function getFeeRateSatVb(chain) {
+  try {
+    const r = await Promise.race([
+      bridge('/api/feerate', { chain }),
+      new Promise((_, reject) => setTimeout(() => reject(new Error('feerate timeout')), 5000)),
+    ]);
+    if (typeof r.feerateSatVb === 'number' && r.feerateSatVb > 0) return r.feerateSatVb;
+  } catch { /* fall through to the floor */ }
+  return FEE_RATE_FALLBACK_SAT_VB;
+}
+
 $('btn-review-send').onclick = async () => {
   clearMsg(); $('send-result').innerHTML = '';
   const to = $('send-to').value.trim();
@@ -266,23 +397,54 @@ $('btn-review-send').onclick = async () => {
   if (!isValidAddress(to, net(sendChain))) return showErr('That address is not valid for ' + sendChain.toUpperCase() + ' regtest.');
   if (!amount || amount <= 0) return showErr('Enter an amount greater than 0.');
   try {
-    const res = await bridge('/api/utxos', { chain: sendChain, addresses: scanAddresses(sendChain) });
-    // Coin control: on KAT the bridge tells us which UTXOs hold an
-    // inscription or Rune (from the local ord index). If the index is
-    // unreachable the protection state is UNKNOWN — the send is blocked
-    // rather than risking a Rune/inscription as an ordinary input.
-    if (sendChain === 'kat' && !res.protectedKnown) {
-      return showErr('Cannot verify which UTXOs hold Runes or inscriptions — the ord index is unreachable (' + (res.protectedReason || 'unknown') + '). Send blocked to protect them. Start the ord server and try again.');
-    }
-    const protectedSet = new Set((res.utxos || []).filter((u) => u.protected).map((u) => outpointKey(u.txid, u.vout)));
+    const addrs = (await discoverAddresses(sendChain)).entries;
+    const res = await bridge('/api/utxos', { chain: sendChain, addresses: addrs });
+    // RTW-03: the fail-closed gate applies to BOTH chains now. If asset
+    // status cannot be verified the send is blocked — BTC included, since
+    // a BTC UTXO can hold an Ordinal or a Rune (e.g. BAW) that an ordinary
+    // spend would move or burn. No warning-and-continue path exists.
+    checkProtectionGate(sendChain, res.protectedKnown, res.protectedReason);
+    const protectedSet = new Set(
+      (res.utxos || []).filter((u) => u.protected || u.protectionUnknown).map((u) => outpointKey(u.txid, u.vout)),
+    );
     const amountSat = Math.round(amount * 1e8);
-    const spendable = selectSpendableUtxos(res.utxos, amountSat, FEE_SAT, protectedSet);
-    const hex = buildSignedTx({ network: net(sendChain), seed, utxos: spendable, toAddress: to, amountSat, feeSat: FEE_SAT, protectedOutpoints: protectedSet });
-    const decoded = decodeTx(hex);
-    pendingSend = { hex, chain: sendChain };
+    // RTW-07: size-based fee. Selection depends on the fee and the fee
+    // depends on the input count, so iterate until they agree (≤3 rounds).
+    const feeRateSatVb = await getFeeRateSatVb(sendChain);
+    let feeSat = estimateFeeSat({ inputs: 1, outputs: 2, feeRateSatVb });
+    let spendable = [];
+    for (let i = 0; i < 3; i++) {
+      spendable = selectSpendableUtxos(res.utxos, amountSat, feeSat, protectedSet);
+      const nextFee = estimateFeeSat({ inputs: spendable.length, outputs: 2, feeRateSatVb });
+      if (nextFee === feeSat) break;
+      feeSat = nextFee;
+    }
+    const changeIndex = nextChangeIndex[sendChain];
+    // No change output exists when the inputs cover amount + fee exactly —
+    // verifying against a change address then would wrongly fail.
+    const expectedChangeSat = spendable.reduce((s, u) => s + u.value, 0) - amountSat - feeSat;
+    const changeAddress = expectedChangeSat > 0 ? getChangeAddress(seed, net(sendChain), changeIndex) : null;
+    const hex = buildSignedTx({ network: net(sendChain), seed, utxos: spendable, toAddress: to, amountSat, feeSat, changeIndex, protectedOutpoints: protectedSet });
+    // RTW-02: verify the SIGNED transaction against the approved intent
+    // and render the DECODED outputs — never the form fields alone. Any
+    // mismatch throws here, before anything is shown as sendable.
+    const inputValues = spendable.map((u) => u.value);
+    const decoded = verifyTxAgainstIntent(hex, {
+      network: net(sendChain), toAddress: to, amountSat, feeSat,
+      changeAddress, inputValues,
+    });
+    const intent = { toAddress: to, amountSat, feeSat, changeAddress, inputValues };
+    pendingSend = { hex, chain: sendChain, intent };
     const lockedNote = protectedSet.size ? `\nProtected (locked, never spent): ${protectedSet.size} UTXO(s) holding a Rune or inscription` : '';
+    const outLines = decoded.outputsDetail.map((o, i) => {
+      const role = o.isOpReturn ? 'runestone' : o.address === to ? 'destination' : o.address === changeAddress ? 'change' : 'other';
+      return `  ${i + 1}. ${o.address || '(OP_RETURN)'} — ${fmt(o.valueSat)} ${sendChain.toUpperCase()} (${role})`;
+    }).join('\n');
     $('send-summary').textContent =
-      `Send ${fmt(amountSat)} ${sendChain.toUpperCase()} to ${to}\nFee ${fmt(FEE_SAT)} ${sendChain.toUpperCase()}\nInputs: ${decoded.inputs} · Outputs: ${decoded.outputs}${lockedNote}\nTx size: ${hex.length / 2} bytes (signed on this device)`;
+      `Send ${fmt(amountSat)} ${sendChain.toUpperCase()} to ${to}\n`
+      + `Fee ${fmt(decoded.feeSat)} ${sendChain.toUpperCase()} (actual, from the signed transaction · ${feeRateSatVb} sat/vB)\n`
+      + `Decoded outputs of the signed transaction:\n${outLines}\n`
+      + `Inputs: ${decoded.inputs} · Tx size: ${hex.length / 2} bytes (signed on this device)${lockedNote}`;
     $('send-review').classList.remove('hidden');
   } catch (e) { showErr('Cannot build this send: ' + e.message); }
 };
@@ -292,13 +454,24 @@ $('btn-confirm-send').onclick = async () => {
   if (!pendingSend) return;
   clearMsg();
   try {
+    // RTW-02: re-verify the exact signed bytes against the approved intent
+    // immediately before broadcast — a review screen is not a promise that
+    // the bytes are unchanged.
+    verifyTxAgainstIntent(pendingSend.hex, { network: net(pendingSend.chain), ...pendingSend.intent });
     const r = await bridge('/api/broadcast', { chain: pendingSend.chain, hex: pendingSend.hex });
     $('send-result').innerHTML = `<div class="ok">Sent. Transaction ID:<br><span class="mono">${escapeHtml(r.txid)}</span><br><span class="sub">It confirms when the next regtest block is mined.</span></div>`;
     $('send-review').classList.add('hidden');
     $('send-to').value = ''; $('send-amount').value = '';
+    // RTW-07: rotate the change address — the next send uses a fresh one.
+    nextChangeIndex[pendingSend.chain]++;
+    persistAddrState();
     pendingSend = null;
     await refreshBalances();
-  } catch (e) { showErr('Broadcast failed: ' + e.message); }
+  } catch (e) {
+    pendingSend = null;
+    $('send-review').classList.add('hidden');
+    showErr('Broadcast failed: ' + e.message);
+  }
 };
 
 $('btn-refresh').onclick = () => refreshAll();

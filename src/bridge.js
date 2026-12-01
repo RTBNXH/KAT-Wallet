@@ -4,15 +4,113 @@
 //
 // SECURITY: this bridge NEVER sees a private key, a seed, or a mnemonic. It
 // only receives addresses (public), UTXO queries, and signed raw transactions.
-// It binds 127.0.0.1 only. In production the bridge is replaced by a Neutrino
-// (BIP 157/158) light client inside the app (DESIGN.md §7.3) — there is no
-// server in the production path at all.
+// It binds 127.0.0.1 only. Loopback alone is NOT treated as authentication:
+// every request must carry the random per-launch token printed at startup
+// (X-Bridge-Token header), the Origin must be a loopback origin when one is
+// sent, and the Host header must name this bridge — so a malicious website
+// cannot drive the bridge from the user's browser. In production the bridge
+// is replaced by a Neutrino (BIP 157/158) light client inside the app
+// (DESIGN.md §7.3) — there is no server in the production path at all.
 //
 // Usage: node src/bridge.js   (nodes must already be running — see tools/start-regtest.sh)
+//   The startup log prints the per-launch token; paste it into the wallet
+//   app when prompted (once per session, kept in memory only). For automated
+//   tests, set BRIDGE_TOKEN to a fixed value instead of a random one.
 // Endpoints (POST JSON): /api/status /api/balance /api/utxos /api/broadcast
-//                        /api/history /api/runes /api/peers
+//                        /api/history /api/runes /api/peers /api/feerate
 import http from 'node:http';
 import fs from 'node:fs';
+import crypto from 'node:crypto';
+import { isValidAddress, NETWORKS } from './core.js';
+
+const PORT = process.env.BRIDGE_PORT || 8787;
+
+// RTW-04: random per-launch auth token. Generated at startup, printed to
+// the console, required as the X-Bridge-Token header on every /api call.
+// BRIDGE_TOKEN pins it for automated tests only — never set it in a shared
+// environment, and never ship a bridge with a fixed token to a user.
+const BRIDGE_TOKEN = process.env.BRIDGE_TOKEN || crypto.randomBytes(32).toString('hex');
+const TOKEN_FROM_ENV = !!process.env.BRIDGE_TOKEN;
+
+// RTW-04: strict Origin allow-list. Default: loopback origins only
+// (http(s)://127.0.0.1[:port] or localhost[:port]) plus the serialized
+// `null` origin a file:// page sends — the wallet is often opened straight
+// from disk during dev. A missing Origin (curl, Node, the test harness) is
+// allowed through the Origin check but must still present the token.
+// BRIDGE_ALLOWED_ORIGINS (comma-separated exact origins) overrides this.
+const ALLOWED_ORIGINS = process.env.BRIDGE_ALLOWED_ORIGINS
+  ? process.env.BRIDGE_ALLOWED_ORIGINS.split(',').map((s) => s.trim()).filter(Boolean)
+  : null;
+function originAllowed(origin) {
+  if (!origin) return true; // non-browser client — token is the gate
+  if (origin === 'null') return true; // file:// wallet page
+  if (ALLOWED_ORIGINS) return ALLOWED_ORIGINS.includes(origin);
+  return /^(https?):\/\/(127\.0\.0\.1|localhost)(:\d+)?$/.test(origin);
+}
+
+const MAX_BODY_BYTES = 256 * 1024; // RTW-04: 256 KB request-body cap
+const MAX_ADDRESSES = 500; // RTW-04: cap on addresses arrays. Gap-limit discovery
+// returns last-used + 40 entries per chain, so the cap must clear that for
+// well-used wallets; 500 keeps a malicious page from forcing thousands of
+// scantxoutset RPCs while the token already gates who may call at all.
+const MAX_HEX_CHARS = 200_000; // ~100 KB raw tx, far above any wallet tx
+const RATE_WINDOW_MS = 60_000;
+const RATE_MAX_REQUESTS = 600; // per IP per minute. Deliberately generous:
+// the wallet's own gap-limit discovery (RTW-05) bursts ~90 balance calls
+// per refresh across both chains, and two refreshes in a minute is normal
+// use — 120/min (the first value tried) 429'd the app's own post-send
+// refresh and left a stale balance on screen (caught by test/app-smoke.mjs).
+// 600 still bounds a malicious page's hammering to 10 req/s; the token is
+// the real gate, the rate limit is defence in depth.
+const rateBuckets = new Map(); // ip -> [timestamps]
+function rateLimited(ip) {
+  const now = Date.now();
+  const bucket = (rateBuckets.get(ip) || []).filter((t) => now - t < RATE_WINDOW_MS);
+  bucket.push(now);
+  rateBuckets.set(ip, bucket);
+  return bucket.length > RATE_MAX_REQUESTS;
+}
+
+// RTW-04: parameter validation, before any RPC call.
+function validateChain(chain) {
+  if (chain !== 'kat' && chain !== 'btc') throw new Error('Invalid chain: ' + String(chain));
+  return chain;
+}
+function networkFor(chain) {
+  return chain === 'kat' ? NETWORKS.katRegtest : NETWORKS.btcRegtest;
+}
+function validateAddress(chain, address) {
+  if (typeof address !== 'string' || address.length < 8 || address.length > 128) {
+    throw new Error('Invalid address');
+  }
+  if (!isValidAddress(address, networkFor(chain))) {
+    throw new Error(`Invalid ${chain.toUpperCase()} address: ${address}`);
+  }
+  return address;
+}
+function validateAddressList(chain, list) {
+  if (!Array.isArray(list)) throw new Error('addresses must be an array');
+  if (list.length === 0) throw new Error('addresses must not be empty');
+  if (list.length > MAX_ADDRESSES) throw new Error(`addresses array too large (max ${MAX_ADDRESSES})`);
+  return list.map((a) => {
+    const address = typeof a === 'string' ? a : a?.address;
+    validateAddress(chain, address);
+    const d = typeof a === 'object' && a !== null ? a.derivation : undefined;
+    if (d !== undefined) {
+      for (const k of ['account', 'change', 'index']) {
+        if (!Number.isInteger(d[k]) || d[k] < 0 || d[k] > 100000) throw new Error(`Invalid derivation ${k}`);
+      }
+    }
+    return a;
+  });
+}
+function validateHex(hex) {
+  if (typeof hex !== 'string' || !/^[0-9a-fA-F]+$/.test(hex) || hex.length % 2 !== 0) {
+    throw new Error('Invalid transaction hex');
+  }
+  if (hex.length > MAX_HEX_CHARS) throw new Error('Transaction hex too large');
+  return hex;
+}
 
 const HOME = process.env.HOME || '/home/hatch';
 export const NODES = {
@@ -36,8 +134,19 @@ function rpc(chain, method, params = [], wallet = null) {
   const path = wallet ? `/wallet/${encodeURIComponent(wallet)}` : '/';
   return fetch(`http://127.0.0.1:${node.rpcPort}${path}`, {
     method: 'POST',
+    signal: AbortSignal.timeout(60_000), // RTW-04: no unbounded RPC wait.
+    // 60 s (not 25 s): on this 1.5-CPU VM a slow-but-working node call
+    // (e.g. right after mining, while ord indexes the new block) can take
+    // tens of seconds; aborting it turns a completed send into a false
+    // 'Broadcast failed' even though the tx landed. 60 s still bounds it.
     headers: {
       'Content-Type': 'application/json',
+      // Fresh connection per RPC: reusing a pooled keep-alive socket to the
+      // node's HTTP server intermittently hung for ~25s (until the abort
+      // fired) while the node itself answered in milliseconds via a fresh
+      // connection (bitcoin-cli). Localhost connection setup is ~1ms, so
+      // closing each time costs nothing and removes the stall.
+      Connection: 'close',
       Authorization: 'Basic ' + Buffer.from(cookie).toString('base64'),
     },
     body: JSON.stringify({ jsonrpc: '1.0', id: 'kat-wallet', method, params }),
@@ -137,6 +246,8 @@ const routes = {
   },
 
   '/api/balance': async ({ chain, address }) => {
+    validateChain(chain);
+    validateAddress(chain, address);
     // Core's scantxoutset returns { txouts: <count>, unspents: [...],
     // total_amount: <coins> } — NOT total_amt / txouts-array.
     const scan = await rpc(chain, 'scantxoutset', ['start', [`addr(${address})`]]);
@@ -144,9 +255,11 @@ const routes = {
   },
 
   '/api/utxos': async ({ chain, addresses }) => {
+    validateChain(chain);
+    const list = validateAddressList(chain, addresses);
     // addresses: [{ address, derivation: { account, change, index } }]
     const utxos = [];
-    for (const a of addresses) {
+    for (const a of list) {
       const one = await rpc(chain, 'scantxoutset', ['start', [`addr(${a.address})`]]);
       for (const t of one.unspents) {
         utxos.push({ txid: t.txid, vout: t.vout, value: toSats(t.amount), scriptPubKey: t.scriptPubKey, derivation: a.derivation });
@@ -160,10 +273,16 @@ const routes = {
     // freeze list to go stale. An outpoint the index cannot answer for is
     // locked too (fail closed). If the index itself is unreachable the
     // protection state is UNKNOWN (protectedKnown: false) and the app blocks
-    // KAT sends rather than spending blind. BTC has no ord index on regtest,
-    // so its UTXOs carry protected: false with protectedKnown: false — a
-    // known gap, recorded in WALLET-NOTES.md.
-    let protectedKnown = chain !== 'kat';
+    // sends rather than spending blind. BTC has no ord index on regtest, so
+    // its UTXOs carry protectionUnknown: true with protectedKnown: false
+    // (RTW-03) — BTC sends are blocked until a BTC ord index exists.
+    // RTW-03: protection is KNOWN only when the ord index actually answered
+    // for this chain. BTC has no ord index, so its status is UNKNOWN
+    // (protectedKnown: false) — the previous code initialised this flag to
+    // `chain !== 'kat'`, which claimed BTC protection was "known" while the
+    // reason string said there was no index. The flag now starts false and
+    // is set true only by a successful KAT index probe below.
+    let protectedKnown = false;
     let protectedReason = chain !== 'kat' ? 'no ord index for this chain on regtest' : null;
     if (chain === 'kat') {
       try {
@@ -183,15 +302,41 @@ const routes = {
       } catch (e) {
         protectedKnown = false;
         protectedReason = 'ord index unreachable: ' + e.message;
-        for (const u of utxos) { u.protected = false; u.inscriptions = []; u.runes = {}; }
+        // RTW-03: the index cannot answer — lock every UTXO rather than
+        // stamping it safe. protectionUnknown + protected keeps both the
+        // app gate and coin selection fail-closed.
+        for (const u of utxos) { u.protected = true; u.protectionUnknown = true; u.inscriptions = []; u.runes = {}; }
       }
     } else {
-      for (const u of utxos) { u.protected = false; u.inscriptions = []; u.runes = {}; }
+      // RTW-03: BTC has no ord index on regtest, so the status of every BTC
+      // UTXO is UNKNOWN — never stamp `protected: false` (that claims "safe
+      // to spend" from an absence of data). The app blocks BTC sends while
+      // protectedKnown is false, and selection excludes protectionUnknown
+      // UTXOs even if the gate is ever bypassed.
+      for (const u of utxos) { u.protectionUnknown = true; u.inscriptions = []; u.runes = {}; }
     }
     return { chain, utxos, protectedKnown, protectedReason };
   },
 
+  '/api/feerate': async ({ chain }) => {
+    // RTW-07: fee estimation for the app's size-based fee. estimatesmartfee
+    // returns BTC/kvB; convert to sats/vB. On regtest there is usually no
+    // fee history, so the node answers -1 — fall back to a sane floor
+    // (2 sat/vB) and say so honestly instead of inventing a rate.
+    validateChain(chain);
+    try {
+      const est = await rpc(chain, 'estimatesmartfee', [6]);
+      const btcPerKvB = est?.feerate;
+      if (typeof btcPerKvB === 'number' && btcPerKvB > 0) {
+        return { chain, feerateSatVb: Math.max(1, Math.ceil(btcPerKvB * 1e8 / 1000)), source: 'estimatesmartfee', confTarget: 6 };
+      }
+    } catch { /* fall through to the floor */ }
+    return { chain, feerateSatVb: 2, source: 'fallback', confTarget: 6, note: 'estimatesmartfee unavailable on this regtest node — using the 2 sat/vB floor' };
+  },
+
   '/api/broadcast': async ({ chain, hex }) => {
+    validateChain(chain);
+    validateHex(hex);
     const txid = await rpc(chain, 'sendrawtransaction', [hex]);
     return { chain, txid };
   },
@@ -200,7 +345,8 @@ const routes = {
     // Accepts one address or an array (the app passes all scanned addresses
     // so sends FROM change/receive[1+] show up too — a single-address watch
     // would miss them). Imports all of them in one call, one rescan.
-    const list = addresses && addresses.length ? addresses : [address];
+    validateChain(chain);
+    const list = addresses && addresses.length ? validateAddressList(chain, addresses).map((a) => (typeof a === 'string' ? a : a.address)) : [validateAddress(chain, address)];
     await importAddresses(chain, list);
     const txs = await rpc(chain, 'listtransactions', ['*', 50, 0, true], 'watch');
     // Wallet-wide history (a wallet UI shows the whole wallet, not one
@@ -216,11 +362,15 @@ const routes = {
     // must be running with --index-runes --index-addresses against the same
     // KAT regtest node. If ord is down, this says so honestly — never an
     // invented balance. Only KAT has an ord index on regtest.
+    validateChain(chain);
     if (chain !== 'kat') {
       return { chain, connected: false, reason: 'no ord index for this chain on regtest', runes: [], inscriptions: [] };
     }
-    const list = (addresses && addresses.length ? addresses : address ? [address] : [])
+    const rawList = (addresses && addresses.length ? addresses : address ? [address] : []);
+    if (rawList.length > MAX_ADDRESSES) throw new Error(`addresses array too large (max ${MAX_ADDRESSES})`);
+    const list = rawList
       .map((a) => (typeof a === 'string' ? a : a.address)).filter(Boolean);
+    for (const a of list) validateAddress(chain, a);
     try {
       // Liveness probe: the genesis rune is seeded when the index is created.
       await ordJson('/rune/1:0');
@@ -244,22 +394,92 @@ const routes = {
   },
 
   '/api/peers': async ({ chain }) => {
+    validateChain(chain);
     const peers = await rpc(chain, 'getpeerinfo');
     const info = await rpc(chain, 'getblockchaininfo');
     return { chain, peerCount: peers.length, height: info.blocks, bestblockhash: info.bestblockhash };
   },
 };
 
+// RTW-04: hardened server. Loopback bind is the last line of defence,
+// not the only one:
+//  - Host header must name this bridge (127.0.0.1:<port> / localhost:<port>)
+//  - Origin, when sent, must be an allowed loopback origin (no wildcard CORS)
+//  - every /api call needs the per-launch X-Bridge-Token header
+//  - Content-Type must be application/json; other types are refused
+//  - request bodies are capped at 256 KB (oversize connections destroyed)
+//  - per-IP rate limit (120/min) + request/server timeouts
 const server = http.createServer(async (req, res) => {
-  res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+  const sendJson = (status, obj) => {
+    res.writeHead(status, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(obj));
+  };
+  // Host check first: DNS-rebinding / Host-spoofed requests are rejected
+  // before any routing or CORS handling.
+  const host = String(req.headers.host || '');
+  if (host !== `127.0.0.1:${PORT}` && host !== `localhost:${PORT}`) {
+    sendJson(403, { error: 'forbidden host' });
+    return;
+  }
+  const origin = req.headers.origin;
+  if (origin && !originAllowed(origin)) {
+    sendJson(403, { error: 'forbidden origin' });
+    return;
+  }
+  // CORS: reflect the (validated) origin, never '*'. Preflights carry no
+  // auth token by design, so they are answered here, before the token check.
+  if (origin && origin !== 'null') {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Vary', 'Origin');
+  }
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Bridge-Token');
+  res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
   if (req.method === 'OPTIONS') { res.writeHead(204); res.end(); return; }
-  if (req.method !== 'POST' || !routes[req.url]) { res.writeHead(404); res.end(JSON.stringify({ error: 'not found' })); return; }
+  if (req.method !== 'POST' || !routes[req.url]) { sendJson(404, { error: 'not found' }); return; }
+  // Per-launch token: required on every API route, no exceptions.
+  if (req.headers['x-bridge-token'] !== BRIDGE_TOKEN) {
+    sendJson(401, { error: 'missing or invalid bridge token' });
+    return;
+  }
+  const ip = req.socket.remoteAddress || 'unknown';
+  if (rateLimited(ip)) {
+    res.writeHead(429, { 'Content-Type': 'application/json', 'Retry-After': '60' });
+    res.end(JSON.stringify({ error: 'rate limited — try again in a minute' }));
+    return;
+  }
+  const contentType = String(req.headers['content-type'] || '');
+  if (!contentType.startsWith('application/json')) {
+    sendJson(415, { error: 'Content-Type must be application/json' });
+    return;
+  }
   let body = '';
-  req.on('data', (c) => { body += c; });
+  let bodyBytes = 0;
+  let oversize = false;
+  req.on('data', (c) => {
+    if (oversize) return;
+    bodyBytes += c.length;
+    if (bodyBytes > MAX_BODY_BYTES) {
+      oversize = true;
+      sendJson(413, { error: 'request body too large (max 256 KB)' });
+      req.destroy(); // oversize connections are destroyed, not drained
+      return;
+    }
+    body += c;
+  });
   req.on('end', async () => {
+    if (oversize) return;
+    let parsed = {};
     try {
-      const out = await routes[req.url](body ? JSON.parse(body) : {});
+      parsed = body ? JSON.parse(body) : {};
+      if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new Error('request body must be a JSON object');
+      }
+    } catch (e) {
+      sendJson(400, { error: 'malformed JSON: ' + e.message });
+      return;
+    }
+    try {
+      const out = await routes[req.url](parsed);
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify(out));
     } catch (e) {
@@ -269,7 +489,14 @@ const server = http.createServer(async (req, res) => {
   });
 });
 
-const PORT = process.env.BRIDGE_PORT || 8787;
+server.timeout = 90_000; // RTW-04: request + server timeouts. 90 s (not
+server.requestTimeout = 90_000; // 30 s): a slow-but-working RPC on this
+server.headersTimeout = 10_000; // 1.5-CPU VM can take tens of seconds
+// right after mining; destroying the response at 30 s turned completed
+// work into false failures. 90 s still bounds every request.
+
 server.listen(PORT, '127.0.0.1', () => {
   console.log(`KAT Wallet bridge listening on http://127.0.0.1:${PORT} (dev only, regtest)`);
+  console.log(`Bridge token${TOKEN_FROM_ENV ? ' (from BRIDGE_TOKEN env)' : ' (random per launch)'}: ${BRIDGE_TOKEN}`);
+  console.log('Paste the token into the wallet app when prompted — it is kept in memory only, never written to disk.');
 });

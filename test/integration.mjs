@@ -5,7 +5,7 @@
 // wallet code through the bridge. Prints txids + balances as evidence.
 // Run: node test/integration.mjs   (nodes + bridge must be running)
 import fs from 'node:fs';
-import { mnemonicToSeed, getReceiveAddress, getChangeAddress, buildSignedTx, buildRuneSplitTx, selectSpendableUtxos, outpointKey, NETWORKS } from '../src/core.js';
+import { mnemonicToSeed, getReceiveAddress, getChangeAddress, buildSignedTx, buildRuneSplitTx, selectSpendableUtxos, outpointKey, checkProtectionGate, NETWORKS } from '../src/core.js';
 
 const HOME = process.env.HOME || '/home/hatch';
 const BRIDGE = 'http://127.0.0.1:8787';
@@ -31,7 +31,12 @@ async function rpc(chain, method, params = [], wallet = null) {
 }
 
 async function bridge(path, body) {
-  const res = await fetch(BRIDGE + path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  // RTW-04: the bridge requires the per-launch token. Pass it via
+  // BRIDGE_TOKEN (start the bridge with the same value, e.g.
+  // BRIDGE_TOKEN=<token> node src/bridge.js).
+  const headers = { 'Content-Type': 'application/json' };
+  if (process.env.BRIDGE_TOKEN) headers['X-Bridge-Token'] = process.env.BRIDGE_TOKEN;
+  const res = await fetch(BRIDGE + path, { method: 'POST', headers, body: JSON.stringify(body) });
   const j = await res.json();
   if (j.error) throw new Error(`bridge ${path}: ${j.error}`);
   return j;
@@ -213,6 +218,26 @@ async function main() {
 
   const btcUtxos = await bridge('/api/utxos', { chain: 'btc', addresses: [{ address: btcAddr0, derivation: { account: 0, change: 0, index: 0 } }] });
   console.log('BTC UTXOs found:', btcUtxos.utxos.length);
+  // RTW-03 (bridge half): BTC status is UNKNOWN, never stamped safe —
+  // no `protected: false` on any BTC UTXO, protectionUnknown set, and the
+  // fail-closed gate refuses a BTC send while protectedKnown is false.
+  if (btcUtxos.protectedKnown !== false) throw new Error('RTW-03: BTC protectedKnown must be false (no BTC ord index on regtest)');
+  for (const u of btcUtxos.utxos) {
+    if (!u.protectionUnknown) throw new Error('RTW-03: BTC UTXO must carry protectionUnknown: true');
+    if ('protected' in u) throw new Error('RTW-03: BTC UTXO must NOT be stamped protected: false when status is unknown');
+  }
+  try {
+    checkProtectionGate('btc', btcUtxos.protectedKnown, btcUtxos.protectedReason);
+    throw new Error('RTW-03: BTC send gate should have refused with protectedKnown: false');
+  } catch (e) {
+    if (!/Send blocked/.test(e.message)) throw e;
+  }
+  console.log('RTW-03: BTC UTXOs are protectionUnknown; the app-level gate refuses BTC sends (see below)');
+  // NOTE: the send below drives core + bridge directly, as the OPERATOR
+  // (the same privilege as funding from the miner wallet) — it deliberately
+  // bypasses the app's fail-closed gate, which is what the test wallet's
+  // regtest funding needs. The app itself refuses a BTC send while
+  // protectedKnown is false (asserted above + in test/app-smoke.mjs).
   const btcHex = buildSignedTx({ network: NETWORKS.btcRegtest, seed, utxos: btcUtxos.utxos, toAddress: btcAddr1, amountSat: 0.1 * 1e8, feeSat: 1000 });
   const btcTx = await bridge('/api/broadcast', { chain: 'btc', hex: btcHex });
   console.log('BTC wallet send txid:', btcTx.txid);

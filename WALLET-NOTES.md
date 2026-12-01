@@ -238,7 +238,8 @@ node test/app-smoke.mjs  # browser-bundle smoke test (needs nodes + bridge)
 - **KAT SLIP-0044 coin type `314` is a PLACEHOLDER** (marked as such in
   `src/core.js` and WALLET-PLAN.md §6 Q1). It is NOT verified/registered.
   Changing it later changes every KAT address — it MUST be settled before
-  testnet.
+  testnet. *Status 2026-11-30 (security remediation RTW-08): confirmed still
+  pending DeWayn's decision — deliberately NOT changed in this remediation.*
 - **Contributor mode** — the toggle exists in Advanced, OFF by default, with
   the plain-language cost notice, but it does nothing yet (switching it on
   shows "not built yet" and stays off). No node code, no bond handling, no
@@ -295,9 +296,9 @@ node test/app-smoke.mjs  # browser-bundle smoke test (needs nodes + bridge)
       ciphertext blob; mnemonic + seed are in-memory only while unlocked);
       sensitive values cleared on lock (`mnemonic = null; seed = null;
       pendingSend = null`, password field cleared — `app.js` `lock()`).
-      Minor hardening note: the seed Buffer reference is dropped on lock
-      but the bytes are not explicitly zeroed (`fill(0)`) — GC reclaims it;
-      add explicit zeroing in the mobile build.
+      Fixed 2026-11-30 (RTW-01): the seed Buffer is now explicitly zeroed
+      with `fill(0)` before being dropped, and `draftMnemonic` is nulled
+      and all phrase/password fields are emptied on lock and wipe.
 - [x] No mainnet, no real funds, nothing published. Regtest only.
 - [ ] Third-party audit before mainnet — NOT DONE (required, see above).
 - [ ] Production backend (Neutrino light client in-app, per DESIGN.md §7.3)
@@ -309,3 +310,87 @@ node test/app-smoke.mjs  # browser-bundle smoke test (needs nodes + bridge)
       (see above). v1 shows the 12 words once.
 - [ ] Argon2id KDF option + hardware-backed storage (Keystore/Secure
       Enclave) — NOT DONE; later, mobile builds.
+
+## Security remediation 2026-11-30
+
+All findings RTW-01–RTW-07 from the 2026-11-30 audit brief, verified in
+`~/workspace/security-remediation/SECURITY-VERIFICATION-WALLET.md`, are
+fixed in this repo. RTW-08 (coin type 314) is a DECISION, not code —
+deliberately unchanged, still pending DeWayn's call. Full write-up:
+`~/workspace/security-remediation/WALLET-REMEDIATION-NOTES.md`.
+
+- **RTW-01 phrase exposure:** `lock()` now clears `#words`, `#seed-words`,
+  `#restore-phrase`, all password fields, hides the recovery panels, nulls
+  `draftMnemonic`, and zeroes the seed Buffer with `fill(0)` before
+  dropping it. Same clearing on wipe. (JS strings cannot be zeroed — only
+  the Buffer is; the mnemonic string is dropped for GC.)
+- **RTW-02 tx verification:** `decodeTx` returns per-output
+  `{address, valueSat, scriptHex, isOpReturn}` plus `outputTotalSat`,
+  `feeSat`, and the change output. The review screen renders the ACTUAL
+  decoded outputs + fee, and `verifyTxAgainstIntent` runs at review and
+  again immediately before broadcast — any mismatch blocks the send.
+- **RTW-03 BTC protection (fail closed):** the bridge no longer stamps
+  `protected: false` on unknown-status UTXOs; BTC UTXOs carry
+  `protectionUnknown: true` and `protectedKnown: false`. The app applies
+  the fail-closed gate to BTC too — ordinary BTC sends are blocked while
+  asset status is unverified (no BTC ord index on regtest).
+- **RTW-04 bridge hardening:** per-launch random token (printed at
+  startup; `BRIDGE_TOKEN` env pins it for automated tests only), required
+  as `X-Bridge-Token` on every `/api` route; strict Origin allow-list
+  (loopback origins + serialized `null` for `file://`, never `*`); Host
+  must be `127.0.0.1:<port>` / `localhost:<port>`; `Content-Type:
+  application/json` required; 256 KB body cap; `addresses` array cap 500;
+  90 s server / 60 s RPC timeouts; 600 req/min per-IP rate limit; parameter
+  validation before any RPC call. The app prompts for the token once per
+  session (`window.prompt`, in memory only, never stored).
+- **RTW-05 gap-limit discovery:** address discovery scans until 20
+  consecutive empty addresses (BIP44 gap limit) instead of the old fixed
+  receive 0–4 / change 0–1. Last-used receive index is persisted per chain
+  in `localStorage` under `kat-wallet-addr-state-v1` — plaintext usage
+  indices only (leaks at most which indices were used, never keys); the
+  encrypted-vault option was not feasible without a vault schema change.
+- **RTW-06 CSP:** `app/index.html` has a restrictive CSP meta tag
+  (`default-src 'none'`, `script-src 'self' 'wasm-unsafe-eval'`,
+  `style-src 'self'`, `connect-src` loopback `:8787` only, no frames/forms/
+  objects/fonts). The inline `<style>` moved to `app/styles.css`.
+  `wasm-unsafe-eval` is required and deliberate — the WASM is inlined as a
+  data URL and compiled from bytes in-page.
+- **RTW-07 fees + change:** the hardcoded `FEE_SAT = 1000` is gone. New
+  `/api/feerate` route (`estimatesmartfee`, conf target 6, floor 1 sat/vB,
+  2 sat/vB fallback when the node has no estimate — as on regtest). The app
+  sizes the fee from the actual tx and rotates the change address to the
+  next change index per send, persisted with the RTW-05 state.
+- **Follow-on fixes found by the smoke test:** the 120/min rate limit
+  429'd the app's own refresh (raised to 600/min); the bridge now sends
+  `Connection: close` on RPC calls (a stale pooled keep-alive socket hung
+  for ~25 s); the feerate fetch is raced against a 5 s timeout with the
+  2 sat/vB floor; overlapping refreshes are serialised per chain so a stale
+  pre-mining refresh cannot overwrite the correct post-mining balance.
+
+**Test evidence (2026-11-30, final code):**
+- `npm test` — 34/34 pass (21 core + 10 bridge + 3 lock-clear).
+- `node test/integration.mjs` — PASSED. KAT send
+  `ae3badcc28e9f54d87a05897295ff99e9c4fb2c70826f07c5406b0bee5b346cc`,
+  BTC send
+  `732429bbed18c3a52a6fb69064023c563b4763da4c895793bed177744dee18eb`;
+  RTW-03 BTC assertions green; Rune split clean; 0 protected UTXOs spent.
+- `node test/app-smoke.mjs` — PASSED (full run). UI send
+  `6c250cdf63cbb737b4735c6d3eafddd0855a91578f8e9ba4fb2413868759bccf`
+  (browser WASM signing); actual fee 426 sats at 2 sat/vB; balance after
+  send+confirm exact (400.00044018); BTC send blocked; seed panel cleared
+  on lock; lock/unlock round-trip OK.
+
+**Still open:** RTW-08 (DeWayn's decision); no BTC ord index (BTC sends
+stay blocked by design); real-browser verification — jsdom only so far,
+DeWayn's Safari playthrough still owed; third-party audit before mainnet;
+bridge is dev-only (production is the Neutrino light client, DESIGN.md
+§7.3); discovery cost (one `scantxoutset` per probed address); seed-string
+zeroing (JS strings can't be zeroed); token UX is `window.prompt`.
+
+**Rig notes (regtest):** the wallet's ord index lives at
+`~/workspace/kat-wallet/tools/ord-index` (ord on port 18081). Do NOT point
+ord at `~/workspace/rtbnxh-chain/build/regtest-ord-data` — it is a fresh
+index that never advanced, and pointing ord at it makes every KAT UTXO read
+unprotected (this exact mistake cost one failed integration run). Bridge on
+port 8787; KAT RPC 19446, BTC RPC 18443. Test mnemonic is `abandon` ×11 +
+`about`; test bridge token `remediation-test-token` (automated tests only).

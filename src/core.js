@@ -142,7 +142,7 @@ export async function decryptSeed(blobJson, password) {
 // the bridge (scantxoutset): [{ txid, vout, value (satoshis), derivation }]
 // `derivation` is { account, change, index } for the input key. Returns the
 // signed raw transaction hex — the ONLY thing ever sent to the bridge.
-export function buildSignedTx({ network, seed, utxos, toAddress, amountSat, feeSat, protectedOutpoints = [], allowProtectedOutpoints = [], runestone = null }) {
+export function buildSignedTx({ network, seed, utxos, toAddress, amountSat, feeSat, protectedOutpoints = [], allowProtectedOutpoints = [], runestone = null, changeIndex = 0 }) {
   if (!isValidAddress(toAddress, network)) throw new Error('Invalid destination address for ' + network.bech32);
   const total = utxos.reduce((s, u) => s + u.value, 0);
   const changeSat = total - amountSat - feeSat;
@@ -167,7 +167,10 @@ export function buildSignedTx({ network, seed, utxos, toAddress, amountSat, feeS
   tx.addOutput(bitcoin.address.toOutputScript(toAddress, network), BigInt(amountSat));
   if (runestone) tx.addOutput(runestone, 0n); // OP_RETURN runestone: output 1, value 0
   if (changeSat > 0) {
-    const changeKey = deriveTaproot(seed, network, { account: 0, change: 1, index: 0 });
+    // RTW-07: change rotates — the caller passes the next unused change
+    // index (tracked + persisted by the app, RTW-05). Default 0 preserves
+    // the old behaviour for callers that manage no state (tests, harness).
+    const changeKey = deriveTaproot(seed, network, { account: 0, change: 1, index: changeIndex });
     tx.addOutput(changeKey.output, BigInt(changeSat));
   }
 
@@ -194,9 +197,95 @@ export function buildSignedTx({ network, seed, utxos, toAddress, amountSat, feeS
   return tx.toHex();
 }
 
-export function decodeTx(hex) {
+// RTW-02: decode the ACTUAL signed transaction — every output, with its
+// address (null for OP_RETURN / unparsable scripts), value, and script.
+// `opts.inputValues` (satoshis per input, in order — the caller knows them
+// from the selected UTXOs; a raw hex alone cannot) lets the fee be computed
+// as sum(inputs) − sum(outputs). `opts.network` enables address decoding;
+// without it, addresses are null and scriptHex is the only identifier.
+// `opts.changeAddress` (when the caller knows it) flags the change output.
+export function decodeTx(hex, opts = {}) {
   const tx = bitcoin.Transaction.fromHex(hex);
-  return { txid: tx.getId(), hex, inputs: tx.ins.length, outputs: tx.outs.length };
+  const network = opts.network || null;
+  const outputs = tx.outs.map((o) => {
+    let address = null;
+    if (network) {
+      try { address = bitcoin.address.fromOutputScript(o.script, network); } catch { address = null; }
+    }
+    return {
+      address,
+      valueSat: Number(o.value),
+      scriptHex: Buffer.from(o.script).toString('hex'),
+      isOpReturn: o.script.length > 0 && o.script[0] === 0x6a,
+    };
+  });
+  const outputTotalSat = outputs.reduce((s, o) => s + o.valueSat, 0);
+  let feeSat = null;
+  if (Array.isArray(opts.inputValues) && opts.inputValues.length === tx.ins.length) {
+    feeSat = opts.inputValues.reduce((s, v) => s + Number(v), 0) - outputTotalSat;
+  }
+  // Change output: the non-destination, non-OP_RETURN output. When the
+  // caller supplies the expected change address, match on it exactly.
+  let changeIndex = -1;
+  if (opts.changeAddress) {
+    changeIndex = outputs.findIndex((o) => o.address === opts.changeAddress);
+  } else {
+    const nonDest = outputs
+      .map((o, i) => ({ o, i }))
+      .filter(({ o }) => !o.isOpReturn && o.address !== opts.destinationAddress);
+    if (nonDest.length === 1) changeIndex = nonDest[0].i;
+  }
+  return {
+    txid: tx.getId(), hex, inputs: tx.ins.length, outputs: tx.outs.length,
+    outputsDetail: outputs, outputTotalSat, feeSat, changeIndex,
+    changeAddress: changeIndex >= 0 ? outputs[changeIndex].address : null,
+    changeSat: changeIndex >= 0 ? outputs[changeIndex].valueSat : 0,
+  };
+}
+
+// RTW-02: compare a signed transaction against the approved intent and
+// reject (throw) on ANY mismatch. The app must call this at review time
+// and refuse to broadcast when it throws — the review screen renders the
+// decoded outputs, never just the form fields. `inputValues` are the
+// selected UTXOs' values, in input order.
+export function verifyTxAgainstIntent(hex, { network, toAddress, amountSat, feeSat, changeAddress = null, inputValues = null }) {
+  const decoded = decodeTx(hex, { network, inputValues, changeAddress, destinationAddress: toAddress });
+  const errors = [];
+  const destOutputs = decoded.outputsDetail.filter((o) => o.address === toAddress);
+  if (destOutputs.length !== 1) {
+    errors.push(`expected exactly 1 output to ${toAddress}, found ${destOutputs.length}`);
+  } else if (destOutputs[0].valueSat !== amountSat) {
+    errors.push(`destination output is ${destOutputs[0].valueSat} sats, intent was ${amountSat} sats`);
+  }
+  if (decoded.feeSat === null) {
+    errors.push('cannot compute the actual fee — input values were not supplied');
+  } else if (decoded.feeSat !== feeSat) {
+    errors.push(`actual fee is ${decoded.feeSat} sats, intent was ${feeSat} sats`);
+  }
+  if (changeAddress) {
+    if (decoded.changeIndex < 0) errors.push(`no output pays the expected change address ${changeAddress}`);
+  } else if (decoded.outputsDetail.some((o) => !o.isOpReturn && o.address !== toAddress && decoded.changeIndex < 0)) {
+    errors.push('unexpected extra output that is neither the destination nor change');
+  }
+  if (decoded.feeSat !== null && decoded.feeSat < 0) errors.push(`negative fee ${decoded.feeSat} — outputs exceed inputs`);
+  if (errors.length) {
+    throw new Error('Signed transaction does not match the approved intent: ' + errors.join('; '));
+  }
+  return decoded;
+}
+
+// RTW-07: size-based fee estimation. P2TR (Taproot key-path) vsize
+// estimates — input ~57.5 vB, output ~43 vB, tx overhead ~10.5 vB
+// (rounded up: 58 / 43 / 11). Conservative on purpose: overestimating the
+// fee slightly beats an underpaid, stuck transaction.
+export function estimateTxVsize({ inputs, outputs, runestoneBytes = 0 }) {
+  const base = 11 + inputs * 58 + outputs * 43;
+  return base + (runestoneBytes > 0 ? runestoneBytes + 2 : 0);
+}
+
+export function estimateFeeSat({ inputs, outputs, feeRateSatVb, runestoneBytes = 0 }) {
+  const rate = Math.max(1, Math.ceil(feeRateSatVb));
+  return Math.ceil(estimateTxVsize({ inputs, outputs, runestoneBytes }) * rate);
 }
 
 // ------------------------------------------------- coin control (DeWayn's brief)
@@ -209,20 +298,37 @@ export function decodeTx(hex) {
 // move a protected UTXO is buildRuneSplitTx below, which carries a Runestone.
 export function outpointKey(txid, vout) { return `${txid}:${vout}`; }
 
+// RTW-03: fail-closed gate for BOTH chains. A send may proceed only when
+// the bridge verified asset status (protectedKnown === true). Unknown
+// status is never treated as safe — the caller blocks, it does not warn
+// and continue. Throws on unknown; returns nothing on success.
+export function checkProtectionGate(chain, protectedKnown, protectedReason = '') {
+  if (!protectedKnown) {
+    throw new Error(
+      `Cannot verify which ${chain.toUpperCase()} UTXOs hold Runes or inscriptions`
+      + (protectedReason ? ` — ${protectedReason}` : '')
+      + '. Send blocked to protect them.',
+    );
+  }
+}
+
 // Deterministic smallest-first selection over SPENDABLE utxos only.
 // Protected outpoints are excluded before selection, never during it.
-// Throws when the spendable balance cannot cover amount + fee — the caller
-// must not fall back to protected funds.
+// RTW-03: a UTXO whose protection status is UNKNOWN
+// (u.protectionUnknown === true) is excluded exactly like a protected one —
+// unknown is never selected as spendable. Throws when the spendable
+// balance cannot cover amount + fee — the caller must not fall back to
+// protected funds.
 export function selectSpendableUtxos(utxos, amountSat, feeSat, protectedOutpoints = []) {
   const locked = new Set((protectedOutpoints instanceof Set ? [...protectedOutpoints] : protectedOutpoints || []).map((k) => String(k)));
-  const spendable = utxos.filter((u) => !locked.has(outpointKey(u.txid, u.vout)));
+  const spendable = utxos.filter((u) => !locked.has(outpointKey(u.txid, u.vout)) && !u.protectionUnknown);
   spendable.sort((a, b) => a.value - b.value || (a.txid < b.txid ? -1 : a.txid > b.txid ? 1 : a.vout - b.vout));
   const need = amountSat + feeSat;
   const picked = [];
   let total = 0;
   for (const u of spendable) { picked.push(u); total += u.value; if (total >= need) break; }
   if (total < need) {
-    throw new Error(`Insufficient spendable funds: have ${total}, need ${need} (${utxos.length - spendable.length} protected UTXO(s) excluded — they hold an inscription or Rune)`);
+    throw new Error(`Insufficient spendable funds: have ${total}, need ${need} (${utxos.length - spendable.length} protected or unknown-status UTXO(s) excluded — they hold an inscription or Rune, or their status could not be verified)`);
   }
   return picked;
 }
@@ -267,7 +373,7 @@ export function encipherRunestoneTransfer({ runeId, amount, output }) {
 // rune UTXO's sat value (the postage); the fee UTXO's remainder is change.
 // Refuses: an inscription on the same UTXO (move it with ord, not this
 // helper), a protected fee UTXO, or a non-positive rune amount.
-export function buildRuneSplitTx({ network, seed, runeUtxo, feeUtxo, toAddress, feeSat, runeId, runeAmount, protectedOutpoints = [] }) {
+export function buildRuneSplitTx({ network, seed, runeUtxo, feeUtxo, toAddress, feeSat, runeId, runeAmount, protectedOutpoints = [], changeIndex = 0 }) {
   if (!isValidAddress(toAddress, network)) throw new Error('Invalid destination address for ' + network.bech32);
   if (outpointKey(runeUtxo.txid, runeUtxo.vout) === outpointKey(feeUtxo.txid, feeUtxo.vout)) {
     throw new Error('Rune UTXO and fee UTXO must be different outpoints');
@@ -285,8 +391,42 @@ export function buildRuneSplitTx({ network, seed, runeUtxo, feeUtxo, toAddress, 
     network, seed,
     utxos: [runeUtxo, feeUtxo],
     toAddress, amountSat: runeUtxo.value, feeSat,
-    runestone,
+    runestone, changeIndex,
     protectedOutpoints,
     allowProtectedOutpoints: [outpointKey(runeUtxo.txid, runeUtxo.vout)],
   });
+}
+
+// RTW-05: BIP44 gap-limit discovery (pure — the caller supplies the
+// balance lookup, so this is unit-testable without a node). Scans receive
+// then change indices from 0, stopping after GAP_LIMIT (20) consecutive
+// empty addresses on each branch. Returns every address with its balance
+// plus the last-used index per branch, so the app can persist them and the
+// receive screen can resume where the user left off. `checkBalance` must
+// resolve to confirmed sats (0 = empty); a lookup failure throws —
+// discovery never silently treats a failed lookup as empty.
+export const GAP_LIMIT = 20;
+
+export async function findUsedAddresses({ deriveAddress, checkBalance }) {
+  const entries = [];
+  let lastReceiveIndex = -1;
+  let lastChangeIndex = -1;
+  for (const change of [0, 1]) {
+    let emptyRun = 0;
+    for (let index = 0; ; index++) {
+      const address = deriveAddress({ change, index });
+      const balanceSat = await checkBalance(address);
+      if (typeof balanceSat !== 'number' || !Number.isFinite(balanceSat) || balanceSat < 0) {
+        throw new Error(`Balance lookup for ${address} returned an invalid value`);
+      }
+      entries.push({ address, derivation: { account: 0, change, index }, balanceSat });
+      if (balanceSat > 0) {
+        emptyRun = 0;
+        if (change === 0) lastReceiveIndex = index; else lastChangeIndex = index;
+      } else if (++emptyRun >= GAP_LIMIT) {
+        break;
+      }
+    }
+  }
+  return { entries, lastReceiveIndex, lastChangeIndex };
 }
