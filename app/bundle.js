@@ -33929,11 +33929,34 @@
   function generateMnemonic2(strength = 128) {
     return bip39.generateMnemonic(strength);
   }
-  function validateMnemonic2(mnemonic2) {
-    return bip39.validateMnemonic(mnemonic2.trim().toLowerCase().replace(/\s+/g, " "));
+  function normalizeMnemonic(mnemonic2) {
+    return String(mnemonic2 || "").trim().toLowerCase().replace(/\s+/g, " ");
   }
-  function mnemonicToSeed(mnemonic2) {
-    return bip39.mnemonicToSeedSync(mnemonic2.trim().toLowerCase().replace(/\s+/g, " "));
+  function validateMnemonic2(mnemonic2) {
+    return bip39.validateMnemonic(normalizeMnemonic(mnemonic2));
+  }
+  function validImportWordCount(mnemonic2) {
+    const words = normalizeMnemonic(mnemonic2).split(" ").filter(Boolean);
+    if (words.length !== 12 && words.length !== 24) return 0;
+    return bip39.validateMnemonic(words.join(" ")) ? words.length : 0;
+  }
+  function mnemonicToSeed(mnemonic2, bip39Passphrase2 = "") {
+    return bip39.mnemonicToSeedSync(normalizeMnemonic(mnemonic2), bip39Passphrase2 || "");
+  }
+  function derivationPath(account = 0, change = 0, index = 0) {
+    return `m/86'/3001'/${account}'/${change}/${index}`;
+  }
+  function passwordStrength(password) {
+    const p = String(password || "");
+    if (!p) return { score: 0, label: "Enter a password" };
+    let score = 0;
+    if (p.length >= 8) score++;
+    if (p.length >= 12) score++;
+    if (p.length >= 16) score++;
+    const classes = [/[a-z]/, /[A-Z]/, /[0-9]/, /[^A-Za-z0-9]/].filter((re) => re.test(p)).length;
+    if (classes >= 3 && p.length >= 10) score++;
+    score = Math.min(4, score);
+    return { score, label: ["Too weak", "Weak", "Fair", "Strong", "Very strong"][score] };
   }
   function deriveTaproot(seed2, network, { account = 0, change = 0, index = 0 } = {}) {
     const root = bip32.fromSeed(Buffer.from(seed2), network);
@@ -33958,6 +33981,29 @@
   }
   function getChangeAddress(seed2, network, index = 0, account = 0) {
     return deriveTaproot(seed2, network, { account, change: 1, index }).address;
+  }
+  function previewAccounts(seed2, network, { startAccount = 0, count = 3, index = 0 } = {}) {
+    const out = [];
+    for (let i = 0; i < count; i++) {
+      const account = startAccount + i;
+      const k = deriveTaproot(seed2, network, { account, change: 0, index });
+      out.push({ account, label: `Account ${account + 1}`, path: k.path, address: k.address, balance: "UNKNOWN" });
+    }
+    return out;
+  }
+  function previewKatAddressTypes(seed2, account = 0, index = 0) {
+    return [
+      { type: "Taproot", network: "KAT mainnet", hrp: "kat", available: true, address: deriveTaproot(seed2, NETWORKS.katMain, { account, change: 0, index }).address },
+      { type: "Taproot", network: "KAT testnet", hrp: "tkat", available: true, address: deriveTaproot(seed2, NETWORKS.katTest, { account, change: 0, index }).address },
+      { type: "Taproot", network: "KAT regtest", hrp: "bcrt", available: true, address: deriveTaproot(seed2, NETWORKS.katRegtest, { account, change: 0, index }).address },
+      { type: "Native SegWit", network: "KAT", hrp: null, available: false, address: null, reason: "Unavailable \u2014 KAT wallets here are Taproot (BIP86) only; no Native SegWit address is derived." },
+      { type: "Nested SegWit", network: "KAT", hrp: null, available: false, address: null, reason: "Unavailable \u2014 KAT wallets here are Taproot (BIP86) only; no Nested SegWit address is derived." },
+      { type: "Legacy", network: "KAT", hrp: null, available: false, address: null, reason: "Unavailable \u2014 KAT wallets here are Taproot (BIP86) only; no Legacy address is derived." }
+    ];
+  }
+  function truncateAddress(address, head = 10, tail = 8) {
+    const a = String(address || "");
+    return a.length <= head + tail + 1 ? a : `${a.slice(0, head)}\u2026${a.slice(-tail)}`;
   }
   function isValidAddress(address, network) {
     try {
@@ -33994,6 +34040,64 @@
     const key = await deriveAesKey(password, unb64(blob.salt));
     const pt = await crypto.subtle.decrypt({ name: "AES-GCM", iv: unb64(blob.iv) }, key, unb64(blob.data));
     return Buffer.from(pt);
+  }
+  var VAULT_KIND = "kat-wallet-vault";
+  function serializeVault({ mnemonic: mnemonic2, bip39Passphrase: bip39Passphrase2 = "", account = 0, network = "katRegtest" }) {
+    return JSON.stringify({
+      kind: VAULT_KIND,
+      version: 2,
+      mnemonic: normalizeMnemonic(mnemonic2),
+      bip39Passphrase: bip39Passphrase2 || "",
+      account: Number.isInteger(account) && account >= 0 ? account : 0,
+      network: ["katMain", "katTest", "katRegtest"].includes(network) ? network : "katRegtest"
+    });
+  }
+  function parseVaultPlaintext(text) {
+    const raw = String(text || "");
+    if (raw.trimStart().startsWith("{")) {
+      let obj = null;
+      try {
+        obj = JSON.parse(raw);
+      } catch {
+        obj = null;
+      }
+      if (obj && obj.kind === VAULT_KIND) {
+        if (obj.version !== 2) throw new Error("Unsupported vault payload version");
+        return {
+          mnemonic: normalizeMnemonic(obj.mnemonic),
+          bip39Passphrase: typeof obj.bip39Passphrase === "string" ? obj.bip39Passphrase : "",
+          account: Number.isInteger(obj.account) && obj.account >= 0 ? obj.account : 0,
+          network: ["katMain", "katTest", "katRegtest"].includes(obj.network) ? obj.network : "katRegtest",
+          legacy: false
+        };
+      }
+      throw new Error("Vault contents are not recognised.");
+    }
+    return { mnemonic: normalizeMnemonic(raw), bip39Passphrase: "", account: 0, network: "katRegtest", legacy: true };
+  }
+  async function encryptVault(vault, password) {
+    const plain = new TextEncoder().encode(serializeVault(vault));
+    try {
+      return await encryptSeed(plain, password);
+    } finally {
+      try {
+        plain.fill(0);
+      } catch {
+      }
+    }
+  }
+  async function decryptVault(blobJson, password) {
+    const pt = await decryptSeed(blobJson, password);
+    try {
+      const vault = parseVaultPlaintext(new TextDecoder().decode(pt));
+      if (!validateMnemonic2(vault.mnemonic)) throw new Error("Vault contents are not a valid phrase.");
+      return vault;
+    } finally {
+      try {
+        pt.fill(0);
+      } catch {
+      }
+    }
   }
   function decodeTx(hex, opts = {}) {
     const tx = Transaction.fromHex(hex);
@@ -34055,6 +34159,11 @@
     }
     if (changeAddress) {
       if (decoded.changeIndex < 0) errors.push(`no output pays the expected change address ${changeAddress}`);
+      for (const o of decoded.outputsDetail) {
+        if (!o.isOpReturn && o.address !== toAddress && o.address !== changeAddress) {
+          errors.push(`unexpected extra output to ${o.address || "(unparsable script)"} (${o.valueSat} sats) \u2014 neither the destination nor change`);
+        }
+      }
     } else if (decoded.outputsDetail.some((o) => !o.isOpReturn && o.address !== toAddress && decoded.changeIndex < 0)) {
       errors.push("unexpected extra output that is neither the destination nor change");
     }
@@ -34134,8 +34243,9 @@
     const allowed = new Set((allowProtectedOutpoints instanceof Set ? [...allowProtectedOutpoints] : allowProtectedOutpoints || []).map((k) => String(k)));
     return { locked, allowed };
   }
-  function buildPsbt({ network, seed: seed2, utxos, toAddress, amountSat, feeSat, changeIndex = 0, runestone = null, protectedOutpoints = [], allowProtectedOutpoints = [] }) {
+  function buildPsbt({ network, seed: seed2, utxos, toAddress, amountSat, feeSat, changeIndex = 0, runestone = null, protectedOutpoints = [], allowProtectedOutpoints = [], account = 0 }) {
     if (!isValidAddress(toAddress, network)) throw new Error("Invalid destination address for " + network.bech32);
+    if (amountSat < 546) throw new Error(`Destination amount ${amountSat} sats is dust (< 546 sats) \u2014 raise the amount`);
     const total = utxos.reduce((s, u) => s + u.value, 0);
     const changeSat = total - amountSat - feeSat;
     if (changeSat < 0) throw new Error(`Insufficient funds: have ${total}, need ${amountSat + feeSat}`);
@@ -34166,7 +34276,7 @@
     if (runestone) psbt.addOutput({ script: runestone, value: 0n });
     let changeAddress = null;
     if (changeSat > 0) {
-      changeAddress = deriveTaproot(seed2, network, { account: 0, change: 1, index: changeIndex }).address;
+      changeAddress = deriveTaproot(seed2, network, { account, change: 1, index: changeIndex }).address;
       psbt.addOutput({ address: changeAddress, value: BigInt(changeSat) });
     }
     return { psbt, base64: psbt.toBase64(), hex: psbt.toHex(), feeSat, inputTotalSat: total, outputTotalSat: amountSat + changeSat, changeAddress };
@@ -34176,23 +34286,27 @@
     const byOutpoint = new Map((utxos || []).map((u) => [outpointKey(u.txid, u.vout), u.derivation]));
     const signed = [];
     const unsigned = [];
+    let signedByUs = 0;
     p.txInputs.forEach((inp, i) => {
       const data = p.data.inputs[i];
+      const txid = Buffer.from(inp.hash).reverse().toString("hex");
+      const key = outpointKey(txid, inp.index);
+      const derivation = byOutpoint.get(key);
       if (data.tapKeySig || data.tapScriptSig && data.tapScriptSig.length) {
         signed.push(i);
+        if (derivation) signedByUs++;
         return;
       }
-      const txid = Buffer.from(inp.hash).reverse().toString("hex");
-      const derivation = byOutpoint.get(outpointKey(txid, inp.index));
       if (!derivation) {
         unsigned.push(i);
         return;
       }
-      const key = deriveTaproot(seed2, network, derivation);
-      p.signInput(i, tweakedKeypair(key));
+      const keypair = deriveTaproot(seed2, network, derivation);
+      p.signInput(i, tweakedKeypair(keypair));
       signed.push(i);
+      signedByUs++;
     });
-    if (signed.length === 0) {
+    if (signedByUs === 0) {
       throw new Error("PSBT signing failed: no input could be signed \u2014 none of the inputs match a key in this wallet");
     }
     return { psbt: p, base64: p.toBase64(), hex: p.toHex(), signed, unsigned };
@@ -34263,9 +34377,10 @@
       throw new Error("Backup check needs 1..wordCount positions");
     }
     const positions = [];
+    const limit = Math.floor(256 / wordCount) * wordCount;
     while (positions.length < count) {
       const b = crypto.getRandomValues(new Uint8Array(1))[0];
-      if (b >= 252) continue;
+      if (b >= limit) continue;
       const pos = b % wordCount;
       if (!positions.includes(pos)) positions.push(pos);
     }
@@ -34273,7 +34388,7 @@
   }
   function checkBackupAnswers(mnemonic2, positions, answers) {
     const words = String(mnemonic2 || "").trim().toLowerCase().replace(/\s+/g, " ").split(" ");
-    if (words.length !== 12) return false;
+    if (words.length !== 12 && words.length !== 24) return false;
     if (!Array.isArray(positions) || !Array.isArray(answers) || positions.length !== answers.length) return false;
     return positions.every((p, i) => words[p] === String(answers[i] || "").trim().toLowerCase());
   }
@@ -34286,7 +34401,7 @@
     return a;
   }
   var GAP_LIMIT = 20;
-  async function findUsedAddresses({ deriveAddress, checkBalance }) {
+  async function findUsedAddresses({ deriveAddress, checkBalance, account = 0 }) {
     const entries = [];
     let lastReceiveIndex = -1;
     let lastChangeIndex = -1;
@@ -34298,7 +34413,7 @@
         if (typeof balanceSat !== "number" || !Number.isFinite(balanceSat) || balanceSat < 0) {
           throw new Error(`Balance lookup for ${address} returned an invalid value`);
         }
-        entries.push({ address, derivation: { account: 0, change, index }, balanceSat });
+        entries.push({ address, derivation: { account, change, index }, balanceSat });
         if (balanceSat > 0) {
           emptyRun = 0;
           if (change === 0) lastReceiveIndex = index;
@@ -34450,6 +34565,7 @@
     throw new Error("KAT Wallet refuses to run inside a frame");
   }
   var BRIDGE = "http://127.0.0.1:8787";
+  var BRIDGE_AVAILABLE = typeof location !== "undefined" && ["127.0.0.1", "localhost"].includes(location.hostname);
   var VAULT_KEY = "kat-wallet-vault-v1";
   var ADDR_STATE_KEY = "kat-wallet-addr-state-v1";
   var FEE_RATE_FALLBACK_SAT_VB = 2;
@@ -34470,8 +34586,16 @@
   var fmt = (sats) => (sats / 1e8).toFixed(8).replace(/0+$/, "").replace(/\.$/, "") || "0";
   var mnemonic = null;
   var seed = null;
+  var bip39Passphrase = "";
   var sendChain = "kat";
   var recvChain = "kat";
+  var currentAccount = 0;
+  var katNetworkKey = "katRegtest";
+  var KAT_NETWORKS = {
+    katRegtest: { label: "KAT Regtest", hrp: "bcrt" },
+    katTest: { label: "KAT Testnet", hrp: "tkat" },
+    katMain: { label: "KAT Mainnet", hrp: "kat" }
+  };
   function loadAddrState() {
     try {
       return JSON.parse(localStorage.getItem(ADDR_STATE_KEY) || "{}");
@@ -34486,23 +34610,111 @@
     }
   }
   var addrState = loadAddrState();
-  var recvIndex = { kat: addrState.kat?.recv ?? 0, btc: addrState.btc?.recv ?? 0 };
-  var nextChangeIndex = { kat: addrState.kat?.nextChange ?? 0, btc: addrState.btc?.nextChange ?? 0 };
+  if (Number.isInteger(addrState.account) && addrState.account >= 0) currentAccount = addrState.account;
+  if (KAT_NETWORKS[addrState.network]) katNetworkKey = addrState.network;
+  var accountIndices = addrState.accounts && typeof addrState.accounts === "object" ? addrState.accounts : {};
+  if (!accountIndices[currentAccount]) {
+    accountIndices[currentAccount] = {
+      kat: { recv: addrState.kat?.recv ?? 0, nextChange: addrState.kat?.nextChange ?? 0 },
+      btc: { recv: addrState.btc?.recv ?? 0, nextChange: addrState.btc?.nextChange ?? 0 }
+    };
+  }
+  var recvIndex = { kat: accountIndices[currentAccount].kat?.recv ?? 0, btc: accountIndices[currentAccount].btc?.recv ?? 0 };
+  var nextChangeIndex = { kat: accountIndices[currentAccount].kat?.nextChange ?? 0, btc: accountIndices[currentAccount].btc?.nextChange ?? 0 };
   function persistAddrState() {
-    addrState = {
+    accountIndices[currentAccount] = {
       kat: { recv: recvIndex.kat, nextChange: nextChangeIndex.kat },
       btc: { recv: recvIndex.btc, nextChange: nextChangeIndex.btc }
     };
+    addrState = {
+      // Top-level kat/btc mirror the active account (legacy readers/tests).
+      kat: accountIndices[currentAccount].kat,
+      btc: accountIndices[currentAccount].btc,
+      account: currentAccount,
+      network: katNetworkKey,
+      accounts: accountIndices
+    };
     saveAddrState(addrState);
   }
+  function loadAccountIndices(account) {
+    const saved = accountIndices[account];
+    recvIndex = { kat: saved?.kat?.recv ?? 0, btc: saved?.btc?.recv ?? 0 };
+    nextChangeIndex = { kat: saved?.kat?.nextChange ?? 0, btc: saved?.btc?.nextChange ?? 0 };
+  }
   var pendingSend = null;
+  var COMMON_PASSWORDS = /* @__PURE__ */ new Set([
+    "password",
+    "password1",
+    "passw0rd",
+    "123456",
+    "12345678",
+    "123456789",
+    "1234567890",
+    "12345",
+    "1234567",
+    "123123",
+    "123321",
+    "1234",
+    "111111",
+    "11111111",
+    "000000",
+    "00000000",
+    "654321",
+    "666666",
+    "121212",
+    "112233",
+    "555555",
+    "qwerty",
+    "qwerty123",
+    "qwertyuiop",
+    "abc123",
+    "1q2w3e4r",
+    "1qaz2wsx",
+    "admin",
+    "letmein",
+    "welcome",
+    "welcome1",
+    "monkey",
+    "dragon",
+    "football",
+    "iloveyou",
+    "sunshine",
+    "master",
+    "123qwe",
+    "aa123456",
+    "donald",
+    "freedom",
+    "whatever",
+    "trustno1",
+    "starwars",
+    "superman",
+    "michael",
+    "jordan",
+    "hunter",
+    "buster",
+    "soccer",
+    "harley",
+    "batman",
+    "andrew",
+    "tigger",
+    "george",
+    "shadow",
+    "cheese",
+    "pepper",
+    "killer",
+    "jessica",
+    "asdfgh",
+    "qazwsx",
+    "123123123",
+    "charlie",
+    "thomas"
+  ]);
+  function isCommonPassword(pass) {
+    return typeof pass === "string" && COMMON_PASSWORDS.has(pass.trim().toLowerCase());
+  }
   var bridgeToken = null;
   function getBridgeToken() {
     if (bridgeToken) return bridgeToken;
-    if (typeof window !== "undefined" && window.__BRIDGE_TOKEN__) {
-      bridgeToken = String(window.__BRIDGE_TOKEN__);
-      return bridgeToken;
-    }
     return null;
   }
   function promptBridgeToken() {
@@ -34514,6 +34726,7 @@
     return bridgeToken;
   }
   async function bridge(path, body) {
+    if (!BRIDGE_AVAILABLE) throw new Error("Bridge offline \u2014 standalone address mode. Balances and sends need the local bridge.");
     if (!getBridgeToken()) promptBridgeToken();
     const headers = { "Content-Type": "application/json" };
     if (bridgeToken) headers["X-Bridge-Token"] = bridgeToken;
@@ -34548,14 +34761,32 @@
     }
     mnemonic = null;
     seed = null;
+    bip39Passphrase = "";
     pendingSend = null;
-    for (const id of ["words", "seed-words"]) {
+    for (const id of ["words", "seed-words", "create-address-preview", "restore-accounts", "settings-accounts", "settings-address-types", "receive-address-types"]) {
       const el = $(id);
       if (el) el.innerHTML = "";
     }
-    for (const id of ["restore-phrase", "create-pass", "create-pass2", "restore-pass", "unlock-pass", "send-to", "send-amount"]) {
+    for (const id of ["restore-phrase", "create-pass", "create-pass2", "restore-pass", "restore-pass2", "restore-bip39-pass", "unlock-pass", "seed-pass", "send-to", "send-amount"]) {
       const el = $(id);
       if (el) el.value = "";
+    }
+    for (const id of ["local-only-check", "safety-check"]) {
+      const el = $(id);
+      if (el) el.checked = false;
+    }
+    const wordsEl = $("words");
+    if (wordsEl) wordsEl.classList.add("blurred");
+    const revealBtn = $("btn-reveal-words");
+    if (revealBtn) revealBtn.textContent = "Reveal words";
+    const spn = $("seed-passphrase-note");
+    if (spn) spn.textContent = "";
+    for (const id of ["dash-addr", "recv-addr", "kat-main-addr"]) {
+      const el = $(id);
+      if (el) {
+        el.textContent = "\u2026";
+        delete el.dataset.full;
+      }
     }
     for (const id of ["words-box", "seed-box", "send-review", "create-box", "restore-box"]) {
       const el = $(id);
@@ -34590,7 +34821,40 @@
   var backupPicks = [];
   var backupVerified = false;
   function updateFinishButton() {
-    $("btn-finish-create").disabled = !($("wrote-down").checked && backupVerified);
+    $("btn-finish-create").disabled = !($("wrote-down").checked && backupVerified && $("safety-check").checked && $("local-only-check").checked);
+  }
+  function wireStrength(passId, barId, labelId) {
+    const update = () => {
+      const { score, label } = passwordStrength($(passId).value);
+      $(barId).className = "strength-bar" + (score ? " s" + score : "");
+      $(labelId).textContent = $(passId).value ? `Password strength: ${label}` : "Enter a password";
+    };
+    $(passId).addEventListener("input", update);
+    update();
+  }
+  wireStrength("create-pass", "create-strength-bar", "create-strength");
+  wireStrength("restore-pass", "restore-strength-bar", "restore-strength");
+  function wireMatch(passId, pass2Id, hintId) {
+    const update = () => {
+      const a = $(passId).value, b = $(pass2Id).value, hint = $(hintId);
+      if (!hint) return;
+      if (!b) {
+        hint.classList.add("hidden");
+        hint.textContent = "";
+        return;
+      }
+      hint.classList.remove("hidden");
+      hint.textContent = a === b ? "Passwords match." : "Passwords do not match yet.";
+    };
+    $(passId).addEventListener("input", update);
+    $(pass2Id).addEventListener("input", update);
+  }
+  wireMatch("create-pass", "create-pass2", "create-pass-match");
+  function addressTypeRows(seedBytes, account) {
+    return previewKatAddressTypes(seedBytes, account).map((r) => r.available ? `<div class="preview-row"><div class="meta"><b>${escapeHtml(r.type)}</b><span>${escapeHtml(r.network)} \xB7 ${escapeHtml(r.hrp)}1\u2026</span></div><div class="addr-line mono">${escapeHtml(r.address)}</div></div>` : `<div class="preview-row"><div class="meta"><b>${escapeHtml(r.type)}</b><span>KAT</span></div><div class="addr-line unavailable">${escapeHtml(r.reason)}</div></div>`).join("");
+  }
+  function accountRows(seedBytes, network, startAccount, count) {
+    return previewAccounts(seedBytes, network, { startAccount, count }).map((a) => `<div class="preview-row"><div class="meta"><b>${escapeHtml(a.label)}</b><span class="mono">${escapeHtml(a.path)}</span></div><div class="addr-line"><div class="mono">${escapeHtml(a.address)}</div><div class="bal">Balance: UNKNOWN</div></div></div>`).join("");
   }
   function startBackupCheck() {
     backupPositions = pickBackupCheckPositions();
@@ -34608,7 +34872,6 @@
     if (!btn || backupVerified || backupPicks.length >= 3) return;
     const word = btn.getAttribute("data-word");
     backupPicks.push(word);
-    btn.disabled = true;
     btn.classList.add("picked");
     $("backup-check-status").textContent = `Picked ${backupPicks.length} of 3: ${backupPicks.join(" \xB7 ")}`;
     if (backupPicks.length < 3) return;
@@ -34628,18 +34891,64 @@
   $("btn-restore").onclick = () => {
     $("restore-box").classList.remove("hidden");
     $("create-box").classList.add("hidden");
+    updateRestorePreview();
   };
   $("wrote-down").onchange = () => {
     updateFinishButton();
+  };
+  $("safety-check").onchange = () => {
+    updateFinishButton();
+  };
+  $("local-only-check").onchange = () => {
+    updateFinishButton();
+  };
+  $("btn-reveal-words").onclick = () => {
+    const blurred = $("words").classList.toggle("blurred");
+    $("btn-reveal-words").textContent = blurred ? "Reveal words" : "Hide words";
+  };
+  $("btn-copy-words").onclick = async () => {
+    if (!draftMnemonic) return showErr("Generate your words first.");
+    try {
+      await navigator.clipboard.writeText(draftMnemonic);
+      showOk("Words copied \u2014 clear your clipboard after writing them down. Paper is safer.");
+    } catch {
+      showErr("Copy failed \u2014 reveal the words and write them down instead.");
+    }
+  };
+  $("import-tab-phrase").onclick = () => {
+    $("import-tab-phrase").classList.add("on");
+    $("import-tab-privkey").classList.remove("on");
+    $("import-phrase-box").classList.remove("hidden");
+    $("import-privkey-box").classList.add("hidden");
+  };
+  $("import-tab-privkey").onclick = () => {
+    $("import-tab-privkey").classList.add("on");
+    $("import-tab-phrase").classList.remove("on");
+    $("import-privkey-box").classList.remove("hidden");
+    $("import-phrase-box").classList.add("hidden");
   };
   $("btn-gen").onclick = async () => {
     clearMsg();
     const p1 = $("create-pass").value, p2 = $("create-pass2").value;
     if (!p1 || p1.length < 8) return showErr("Choose a password of at least 8 characters.");
     if (p1 !== p2) return showErr("The two passwords do not match.");
+    if (!$("local-only-check").checked) return showErr("Tick the local-only warning first \u2014 this password and seed exist only on this device.");
+    if (isCommonPassword(p1)) return showErr("That password is one of the most commonly used passwords \u2014 pick a stronger one that only you would know.");
     draftMnemonic = generateMnemonic2();
     $("words").innerHTML = draftMnemonic.split(" ").map((w, i) => `<span><b>${i + 1}.</b>${escapeHtml(w)}</span>`).join("");
+    $("words").classList.add("blurred");
+    $("btn-reveal-words").textContent = "Reveal words";
     $("words-box").classList.remove("hidden");
+    const draftSeed = mnemonicToSeed(draftMnemonic);
+    try {
+      $("create-address-preview").innerHTML = addressTypeRows(draftSeed, 0);
+    } finally {
+      try {
+        draftSeed.fill(0);
+      } catch {
+      }
+    }
+    if (p1.length < 12) showOk("Heads up: a password under 12 characters is much easier to guess. Use 12 or more if you can \u2014 you can still change it later by restoring with a new password.");
     startBackupCheck();
   };
   $("btn-finish-create").onclick = async () => {
@@ -34647,16 +34956,26 @@
     if (!backupVerified) return showErr("Tap the 3 words in order first \u2014 that proves you saved them.");
     try {
       const pass = $("create-pass").value;
-      const blob = await encryptSeed(new TextEncoder().encode(draftMnemonic), pass);
+      if (isCommonPassword(pass)) return showErr("That password is one of the most commonly used passwords \u2014 pick a stronger one that only you would know.");
+      if (!$("local-only-check").checked || !$("safety-check").checked) return showErr("Tick the local-only warning and the safety checklist first.");
+      const blob = await encryptVault({ mnemonic: draftMnemonic, bip39Passphrase: "", account: 0, network: "katRegtest" }, pass);
       localStorage.setItem(VAULT_KEY, blob);
       mnemonic = draftMnemonic;
       draftMnemonic = null;
+      bip39Passphrase = "";
+      currentAccount = 0;
+      katNetworkKey = "katRegtest";
+      loadAccountIndices(0);
+      persistAddrState();
       seed = mnemonicToSeed(mnemonic);
       $("create-pass").value = "";
       $("create-pass2").value = "";
       $("words").innerHTML = "";
       $("words-box").classList.add("hidden");
+      $("create-address-preview").innerHTML = "";
       $("wrote-down").checked = false;
+      $("safety-check").checked = false;
+      $("local-only-check").checked = false;
       $("btn-finish-create").disabled = true;
       enterMain();
       showOk("Wallet created. Your 12 words are locked on this device with your password.");
@@ -34664,21 +34983,62 @@
       showErr("Could not create wallet: " + e.message);
     }
   };
+  var restorePreviewCount = 3;
+  function updateRestorePreview() {
+    const phrase = normalizeMnemonic($("restore-phrase").value);
+    const count = phrase ? validImportWordCount(phrase) : 0;
+    const words = phrase ? phrase.split(" ").length : 0;
+    $("restore-phrase-status").textContent = !phrase ? "Enter 12 or 24 words." : count ? `Valid ${count}-word phrase.` : `${words} word(s) \u2014 not a valid 12- or 24-word phrase yet. Check spelling and order.`;
+    const account = parseInt($("restore-account").value, 10) || 0;
+    $("restore-path").textContent = derivationPath(account);
+    if (!count) {
+      $("restore-accounts").innerHTML = '<p class="sub">Enter a valid phrase to preview Account 1, 2 and 3.</p>';
+      return;
+    }
+    const draftSeed = mnemonicToSeed(phrase, $("restore-bip39-pass").value);
+    try {
+      $("restore-accounts").innerHTML = accountRows(draftSeed, NETWORKS.katMain, 0, restorePreviewCount);
+    } finally {
+      try {
+        draftSeed.fill(0);
+      } catch {
+      }
+    }
+  }
+  for (const id of ["restore-phrase", "restore-bip39-pass"]) $(id).addEventListener("input", updateRestorePreview);
+  $("restore-account").addEventListener("change", updateRestorePreview);
+  $("btn-scan-more-accounts").onclick = () => {
+    restorePreviewCount += 3;
+    updateRestorePreview();
+  };
   $("btn-do-restore").onclick = async () => {
     clearMsg();
-    const phrase = $("restore-phrase").value.trim().toLowerCase().replace(/\s+/g, " ");
+    const phrase = normalizeMnemonic($("restore-phrase").value);
     const pass = $("restore-pass").value;
-    if (!validateMnemonic2(phrase)) return showErr("Those words are not a valid 12-word phrase. Check the spelling and order.");
+    const pass2 = $("restore-pass2").value;
+    const account = parseInt($("restore-account").value, 10) || 0;
+    if (!validImportWordCount(phrase)) return showErr("Those words are not a valid 12- or 24-word phrase. Check the spelling and order.");
     if (!pass || pass.length < 8) return showErr("Choose a password of at least 8 characters.");
+    if (pass !== pass2) return showErr("The two passwords do not match.");
+    if (isCommonPassword(pass)) return showErr("That password is one of the most commonly used passwords \u2014 pick a stronger one that only you would know.");
     try {
-      const blob = await encryptSeed(new TextEncoder().encode(phrase), pass);
+      const bip39Pass = $("restore-bip39-pass").value;
+      const blob = await encryptVault({ mnemonic: phrase, bip39Passphrase: bip39Pass, account, network: "katRegtest" }, pass);
       localStorage.setItem(VAULT_KEY, blob);
       mnemonic = phrase;
-      seed = mnemonicToSeed(mnemonic);
+      bip39Passphrase = bip39Pass;
+      currentAccount = account;
+      katNetworkKey = "katRegtest";
+      loadAccountIndices(account);
+      persistAddrState();
+      seed = mnemonicToSeed(mnemonic, bip39Passphrase);
       $("restore-phrase").value = "";
       $("restore-pass").value = "";
+      $("restore-pass2").value = "";
+      $("restore-bip39-pass").value = "";
+      $("restore-accounts").innerHTML = "";
       enterMain();
-      showOk("Wallet restored.");
+      showOk(`Wallet imported \u2014 Account ${account + 1} (${derivationPath(account)}).`);
     } catch (e) {
       showErr("Could not restore wallet: " + e.message);
     }
@@ -34687,10 +35047,15 @@
     clearMsg();
     const pass = $("unlock-pass").value;
     try {
-      const pt = await decryptSeed(localStorage.getItem(VAULT_KEY), pass);
-      mnemonic = new TextDecoder().decode(pt);
-      if (!validateMnemonic2(mnemonic)) throw new Error("Vault contents are not a valid phrase.");
-      seed = mnemonicToSeed(mnemonic);
+      const vault = await decryptVault(localStorage.getItem(VAULT_KEY), pass);
+      mnemonic = vault.mnemonic;
+      bip39Passphrase = vault.bip39Passphrase;
+      if (!Number.isInteger(addrState.account)) {
+        currentAccount = vault.account;
+        loadAccountIndices(currentAccount);
+      }
+      if (!KAT_NETWORKS[addrState.network]) katNetworkKey = vault.network;
+      seed = mnemonicToSeed(mnemonic, bip39Passphrase);
       $("unlock-pass").value = "";
       enterMain();
     } catch (e) {
@@ -34704,6 +35069,15 @@
     if (!confirm("Forget this wallet on THIS device? The encrypted vault is deleted. You can only get the wallet back with your 12 words.")) return;
     if (!confirm("Are you sure? Without the 12 words there is no way back.")) return;
     localStorage.removeItem(VAULT_KEY);
+    localStorage.removeItem(ADDR_STATE_KEY);
+    addrState = {};
+    accountIndices = {};
+    currentAccount = 0;
+    katNetworkKey = "katRegtest";
+    recvIndex = { kat: 0, btc: 0 };
+    nextChangeIndex = { kat: 0, btc: 0 };
+    discoveredCache = {};
+    discoveredInflight = {};
     lock();
     showScreen("setup");
     showOk("Wallet forgotten on this device. Your 12 words still restore it anywhere.");
@@ -34716,20 +35090,100 @@
   };
   function enterMain() {
     showScreen("main");
+    syncSettingsControls();
     showRecvAddr();
     restoreContributorToggle();
     refreshAll();
   }
+  function renderDashboard() {
+    if (!seed) return;
+    const netInfo = KAT_NETWORKS[katNetworkKey];
+    $("account-pill").textContent = `Account ${currentAccount + 1}`;
+    $("network-pill").textContent = `${netInfo.label} \xB7 ${netInfo.hrp}`;
+    const dashAddr = deriveTaproot(seed, NETWORKS[katNetworkKey], { account: currentAccount, change: 0, index: recvIndex.kat }).address;
+    $("dash-addr").textContent = truncateAddress(dashAddr);
+    $("dash-addr").dataset.full = dashAddr;
+    $("dash-path").textContent = `${derivationPath(currentAccount, 0, recvIndex.kat)} \xB7 tap the address to copy it in full`;
+    $("settings-path").textContent = derivationPath(currentAccount);
+    $("settings-accounts").innerHTML = accountRows(seed, NETWORKS.katMain, 0, 3);
+    $("settings-address-types").innerHTML = addressTypeRows(seed, currentAccount);
+    $("receive-address-types").innerHTML = addressTypeRows(seed, currentAccount);
+  }
+  function syncSettingsControls() {
+    $("settings-network").value = katNetworkKey;
+    const sel = $("settings-account");
+    if (![...sel.options].some((o) => Number(o.value) === currentAccount)) {
+      const opt = document.createElement("option");
+      opt.value = String(currentAccount);
+      opt.textContent = `Account ${currentAccount + 1}`;
+      sel.appendChild(opt);
+    }
+    sel.value = String(currentAccount);
+  }
+  $("dash-addr").onclick = async () => {
+    const full = $("dash-addr").dataset.full;
+    if (!full) return;
+    try {
+      await navigator.clipboard.writeText(full);
+      showOk("Address copied.");
+    } catch {
+      showErr("Copy failed \u2014 use the Receive tab to copy the full address.");
+    }
+  };
+  $("account-pill").onclick = () => {
+    $("settings-panel").open = true;
+    $("settings-account").focus();
+  };
+  $("network-pill").onclick = () => {
+    $("settings-panel").open = true;
+    $("settings-network").focus();
+  };
+  $("settings-account").onchange = () => {
+    const next = parseInt($("settings-account").value, 10) || 0;
+    if (next === currentAccount) return;
+    persistAddrState();
+    currentAccount = next;
+    loadAccountIndices(next);
+    persistAddrState();
+    discoveredCache = {};
+    showRecvAddr();
+    refreshAll();
+    showOk(`Switched to Account ${next + 1} (${derivationPath(next)}). Balances re-scan through the bridge; standalone they stay UNKNOWN.`);
+  };
+  $("settings-network").onchange = () => {
+    katNetworkKey = KAT_NETWORKS[$("settings-network").value] ? $("settings-network").value : "katRegtest";
+    persistAddrState();
+    showRecvAddr();
+    refreshAll();
+    showOk(katNetworkKey === "katRegtest" ? "KAT Regtest \u2014 bridge balances and sends enabled (test coins)." : `${KAT_NETWORKS[katNetworkKey].label} \u2014 address preview only. Balances UNKNOWN, sending unavailable in this build.`);
+  };
+  $("btn-dash-receive").onclick = () => setTab("receive");
+  $("btn-dash-send").onclick = () => setTab("send");
+  $("btn-dash-utxos").onclick = () => setTab("utxos");
   function setTab(name) {
-    for (const t of ["receive", "send", "history", "runes", "inscriptions"]) {
+    for (const t of ["receive", "send", "utxos", "history", "runes", "inscriptions"]) {
       $("tab-" + t).classList.toggle("on", t === name);
       $("pane-" + t).classList.toggle("hidden", t !== name);
+    }
+    const navFor = { receive: "nav-home", send: "nav-home", utxos: "nav-home", runes: "nav-tokens", inscriptions: "nav-collectibles", history: "nav-activity" };
+    for (const n of ["nav-home", "nav-tokens", "nav-collectibles", "nav-activity", "nav-settings"]) {
+      $(n).classList.toggle("on", n === navFor[name]);
     }
     if (name === "history") refreshHistory();
     if (name === "runes") refreshRunes();
     if (name === "inscriptions") refreshInscriptions();
+    if (name === "utxos") refreshUtxos();
   }
-  for (const t of ["receive", "send", "history", "runes", "inscriptions"]) $("tab-" + t).onclick = () => setTab(t);
+  for (const t of ["receive", "send", "utxos", "history", "runes", "inscriptions"]) $("tab-" + t).onclick = () => setTab(t);
+  $("nav-home").onclick = () => setTab("receive");
+  $("nav-tokens").onclick = () => setTab("runes");
+  $("nav-collectibles").onclick = () => setTab("inscriptions");
+  $("nav-activity").onclick = () => setTab("history");
+  $("nav-settings").onclick = () => {
+    for (const n of ["nav-home", "nav-tokens", "nav-collectibles", "nav-activity", "nav-settings"]) $(n).classList.toggle("on", n === "nav-settings");
+    $("settings-panel").open = true;
+    $("settings-panel").scrollIntoView({ behavior: "smooth", block: "start" });
+  };
   function setChain(kind, chain2) {
     if (kind === "send") {
       sendChain = chain2;
@@ -34746,38 +35200,41 @@
   $("send-btc").onclick = () => setChain("send", "btc");
   $("recv-kat").onclick = () => setChain("recv", "kat");
   $("recv-btc").onclick = () => setChain("recv", "btc");
-  var discoveredCache = { kat: null, btc: null };
-  var discoveredInflight = { kat: null, btc: null };
+  var discoveredCache = {};
+  var discoveredInflight = {};
   async function discoverAddresses(chain2, { force = false } = {}) {
+    const accountAtStart = currentAccount;
+    const cacheKey = `${chain2}:${accountAtStart}`;
     for (; ; ) {
-      if (discoveredCache[chain2] && !force) return discoveredCache[chain2];
-      if (discoveredInflight[chain2]) {
+      if (discoveredCache[cacheKey] && !force) return discoveredCache[cacheKey];
+      if (discoveredInflight[cacheKey]) {
         try {
-          await discoveredInflight[chain2];
+          await discoveredInflight[cacheKey];
         } catch {
         }
-        if (!force && discoveredCache[chain2]) return discoveredCache[chain2];
+        if (!force && discoveredCache[cacheKey]) return discoveredCache[cacheKey];
         continue;
       }
       break;
     }
     const p = (async () => {
       const res = await findUsedAddresses({
-        deriveAddress: ({ change, index }) => deriveTaproot(seed, net(chain2), { account: 0, change, index }).address,
+        account: accountAtStart,
+        deriveAddress: ({ change, index }) => deriveTaproot(seed, net(chain2), { account: accountAtStart, change, index }).address,
         checkBalance: async (address) => (await bridge("/api/balance", { chain: chain2, address })).confirmedSat
       });
-      if (res.lastReceiveIndex >= 0) {
+      if (res.lastReceiveIndex >= 0 && accountAtStart === currentAccount) {
         recvIndex[chain2] = Math.max(recvIndex[chain2], res.lastReceiveIndex);
         persistAddrState();
       }
-      discoveredCache[chain2] = res;
+      discoveredCache[cacheKey] = res;
       return res;
     })();
-    discoveredInflight[chain2] = p;
+    discoveredInflight[cacheKey] = p;
     try {
       return await p;
     } finally {
-      if (discoveredInflight[chain2] === p) discoveredInflight[chain2] = null;
+      if (discoveredInflight[cacheKey] === p) discoveredInflight[cacheKey] = null;
     }
   }
   async function refreshBalances() {
@@ -34814,8 +35271,13 @@
     }
   }
   function showRecvAddr() {
-    const addr = deriveTaproot(seed, net(recvChain), { account: 0, change: 0, index: recvIndex[recvChain] }).address;
+    const recvNetwork = recvChain === "kat" ? NETWORKS[katNetworkKey] : NETWORKS.btcRegtest;
+    const addr = deriveTaproot(seed, recvNetwork, { account: currentAccount, change: 0, index: recvIndex[recvChain] }).address;
     $("recv-addr").textContent = addr;
+    $("recv-note").textContent = recvChain === "btc" ? "Bitcoin regtest address (test coins only) \u2014 this is not a KAT address. A new address is used each time you receive." : katNetworkKey === "katRegtest" ? "KAT regtest address \u2014 give this to whoever is sending you test coins. A new address is used each time you receive; this one is current." : `${KAT_NETWORKS[katNetworkKey].label} address preview \u2014 balances UNKNOWN and sending unavailable in this build. Do not send regtest coins here.`;
+    const mainAddr = deriveTaproot(seed, NETWORKS.katMain, { account: currentAccount, change: 0, index: recvIndex.kat }).address;
+    $("kat-main-addr").textContent = mainAddr;
+    renderDashboard();
   }
   $("btn-copy-addr").onclick = async () => {
     try {
@@ -34829,6 +35291,14 @@
     recvIndex[recvChain]++;
     persistAddrState();
     showRecvAddr();
+  };
+  $("btn-copy-main-addr").onclick = async () => {
+    try {
+      await navigator.clipboard.writeText($("kat-main-addr").textContent);
+      showOk("KAT mainnet address copied.");
+    } catch {
+      showErr("Copy failed \u2014 long-press the address to copy it.");
+    }
   };
   async function refreshHistory() {
     const list = $("history-list");
@@ -34943,6 +35413,32 @@
       prev.innerHTML = `<p class="sub">Preview unavailable: ${escapeHtml(err.message)}</p>`;
     }
   }
+  async function refreshUtxos() {
+    const list = $("utxo-list");
+    if (!BRIDGE_AVAILABLE) {
+      list.innerHTML = '<p class="sub">UNKNOWN \u2014 standalone mode has no bridge, so UTXOs cannot be listed. Nothing is guessed.</p>';
+      return;
+    }
+    list.innerHTML = '<p class="sub">Loading\u2026</p>';
+    try {
+      const addrs = (await discoverAddresses("kat")).entries;
+      const res = await bridge("/api/utxos", { chain: "kat", addresses: addrs });
+      const utxos = res.utxos || [];
+      if (!utxos.length) {
+        list.innerHTML = '<p class="sub">No KAT regtest UTXOs for this account yet.</p>';
+        return;
+      }
+      const gate = res.protectedKnown ? "Protection status verified against the ord index." : `Protection status UNKNOWN${res.protectedReason ? " \u2014 " + escapeHtml(res.protectedReason) : ""}. Sends are blocked until it can be verified.`;
+      list.innerHTML = `<p class="sub">${gate}</p>` + utxos.map((u) => {
+        const state = u.protected ? "\u{1F512} Protected \u2014 holds a Rune or inscription, never spent as ordinary funds" : u.protectionUnknown ? "\u26A0 Unknown status \u2014 excluded from sends until verified" : "Spendable";
+        const deriv = u.derivation ? ` \xB7 ${derivationPath(u.derivation.account ?? currentAccount, u.derivation.change, u.derivation.index)}` : "";
+        return `<div class="tx"><div class="amt">${fmt(u.value)} KAT</div><div class="mono">${escapeHtml(u.txid)}:${u.vout}</div><div class="sub">${state}${deriv}</div></div>`;
+      }).join("");
+    } catch (e) {
+      list.innerHTML = `<p class="sub">UTXOs unavailable: ${escapeHtml(e.message)}</p>`;
+    }
+  }
+  $("btn-refresh-utxos").onclick = () => refreshUtxos();
   async function getFeeRateSatVb(chain2) {
     try {
       const r = await Promise.race([
@@ -34957,6 +35453,9 @@
   $("btn-review-send").onclick = async () => {
     clearMsg();
     $("send-result").innerHTML = "";
+    if (sendChain === "kat" && katNetworkKey !== "katRegtest") {
+      return showErr(`${KAT_NETWORKS[katNetworkKey].label} sending is unavailable in this build \u2014 the bridge is regtest-only. Switch Settings \u2192 Network back to KAT Regtest to send test coins.`);
+    }
     const to = $("send-to").value.trim();
     const amount = parseFloat($("send-amount").value);
     if (!isValidAddress(to, net(sendChain))) return showErr("That address is not valid for " + sendChain.toUpperCase() + " regtest.");
@@ -34980,8 +35479,8 @@
       }
       const changeIndex = nextChangeIndex[sendChain];
       const expectedChangeSat = spendable.reduce((s, u) => s + u.value, 0) - amountSat - feeSat;
-      const changeAddress = expectedChangeSat > 0 ? getChangeAddress(seed, net(sendChain), changeIndex) : null;
-      const built = buildPsbt({ network: net(sendChain), seed, utxos: spendable, toAddress: to, amountSat, feeSat, changeIndex, protectedOutpoints: protectedSet });
+      const changeAddress = expectedChangeSat > 0 ? getChangeAddress(seed, net(sendChain), changeIndex, currentAccount) : null;
+      const built = buildPsbt({ network: net(sendChain), seed, utxos: spendable, toAddress: to, amountSat, feeSat, changeIndex, account: currentAccount, protectedOutpoints: protectedSet });
       const signed = signPsbt({ psbt: built.psbt, network: net(sendChain), seed, utxos: spendable });
       const psbtReport = validatePsbt(signed.psbt, { network: net(sendChain), protectedOutpoints: protectedSet });
       if (psbtReport.feeSat !== feeSat) throw new Error(`PSBT fee ${psbtReport.feeSat} sats does not match the estimated fee ${feeSat} sats \u2014 refusing to send`);
@@ -35021,6 +35520,8 @@ Inputs: ${decoded.inputs} \xB7 Tx size: ${hex.length / 2} bytes (signed on this 
   };
   $("btn-confirm-send").onclick = async () => {
     if (!pendingSend) return;
+    $("btn-confirm-send").disabled = true;
+    $("btn-cancel-send").disabled = true;
     clearMsg();
     try {
       verifyTxAgainstIntent(pendingSend.hex, { network: net(pendingSend.chain), ...pendingSend.intent });
@@ -35037,6 +35538,9 @@ Inputs: ${decoded.inputs} \xB7 Tx size: ${hex.length / 2} bytes (signed on this 
       pendingSend = null;
       $("send-review").classList.add("hidden");
       showErr("Broadcast failed: " + e.message);
+    } finally {
+      $("btn-confirm-send").disabled = false;
+      $("btn-cancel-send").disabled = false;
     }
   };
   $("btn-refresh").onclick = () => refreshAll();
@@ -35047,10 +35551,21 @@ Inputs: ${decoded.inputs} \xB7 Tx size: ${hex.length / 2} bytes (signed on this 
     $("kat-details").classList.toggle("hidden");
   };
   async function refreshAll() {
+    showRecvAddr();
+    if (!BRIDGE_AVAILABLE) {
+      $("bal-kat").textContent = "\u2014";
+      $("bal-btc").textContent = "\u2014";
+      $("sync-note").textContent = "Balance UNKNOWN \u2014 standalone address mode. Balances and sends need the local bridge; addresses above are derived live on this device.";
+      $("node-status").textContent = "Bridge offline in standalone address mode.";
+      return;
+    }
     await refreshBalances();
     await refreshNodeStatus();
     await refreshRunes();
     showRecvAddr();
+    if (katNetworkKey !== "katRegtest") {
+      $("sync-note").textContent = `${KAT_NETWORKS[katNetworkKey].label} preview \u2014 the KAT balance shown is regtest (bridge); ${KAT_NETWORKS[katNetworkKey].label} balance is UNKNOWN and sending there is unavailable.`;
+    }
   }
   var CONTRIBUTOR_KEY = "kat-wallet-contributor-v1";
   function isPhoneDevice() {
@@ -35126,13 +35641,25 @@ Inputs: ${decoded.inputs} \xB7 Tx size: ${hex.length / 2} bytes (signed on this 
       }
     }
   };
-  $("btn-show-seed").onclick = () => {
-    $("seed-words").innerHTML = mnemonic.split(" ").map((w, i) => `<span><b>${i + 1}.</b>${escapeHtml(w)}</span>`).join("");
-    $("seed-box").classList.remove("hidden");
+  $("btn-show-seed").onclick = async () => {
+    clearMsg();
+    const pass = $("seed-pass").value;
+    if (!pass) return showErr("Enter your wallet password to reveal the phrase.");
+    try {
+      const vault = await decryptVault(localStorage.getItem(VAULT_KEY), pass);
+      $("seed-pass").value = "";
+      $("seed-words").innerHTML = vault.mnemonic.split(" ").map((w, i) => `<span><b>${i + 1}.</b>${escapeHtml(w)}</span>`).join("");
+      $("seed-passphrase-note").textContent = vault.bip39Passphrase ? "A BIP39 passphrase is also set on this wallet (not shown). The words alone will not recover these accounts \u2014 you need the passphrase too." : "No BIP39 passphrase is set on this wallet.";
+      $("seed-box").classList.remove("hidden");
+    } catch {
+      showErr("Wrong password \u2014 phrase not shown.");
+    }
   };
   $("btn-hide-seed").onclick = () => {
     $("seed-box").classList.add("hidden");
     $("seed-words").innerHTML = "";
+    $("seed-passphrase-note").textContent = "";
+    $("seed-pass").value = "";
   };
   if (hasVault()) showScreen("unlock");
   else showScreen("setup");
