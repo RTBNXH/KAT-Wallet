@@ -80,7 +80,7 @@ test('standalone: loads in jsdom, wallet creates, contributor toggle renders rul
   const { window } = dom;
   const { document } = window;
   try { window.crypto.subtle = webcrypto.subtle; } catch { Object.defineProperty(window.crypto, 'subtle', { value: webcrypto.subtle }); }
-  window.__BRIDGE_TOKEN__ = 'stub-token';
+  window.prompt = () => 'stub-token'; // L-12: answer the token prompt instead of the removed test hook
   window.fetch = async (url, opts) => {
     const path = String(url).split('8787')[1] || '';
     const body = opts?.body ? JSON.parse(opts.body) : {};
@@ -107,6 +107,7 @@ test('standalone: loads in jsdom, wallet creates, contributor toggle renders rul
   $('btn-create').click();
   $('create-pass').value = 'test-password-123';
   $('create-pass2').value = 'test-password-123';
+  $('local-only-check').checked = true;
   $('btn-gen').click();
   await waitFor(() => !$('words-box').classList.contains('hidden'), 'words shown after generate');
   if ($('backup-check-box').classList.contains('hidden')) throw new Error('backup check box must appear after generating words');
@@ -122,7 +123,10 @@ test('standalone: loads in jsdom, wallet creates, contributor toggle renders rul
   };
   for (const p of readPrompt()) pick(words[p]);
   if (!$('backup-check-status').textContent.includes('Correct')) throw new Error('correct backup answer must pass, got: ' + $('backup-check-status').textContent);
-  if ($('btn-finish-create').disabled) throw new Error('finish must enable after the backup check passes');
+  if (!$('btn-finish-create').disabled) throw new Error('finish must still need the safety checklist');
+  $('safety-check').checked = true;
+  $('safety-check').dispatchEvent(new window.Event('change', { bubbles: true }));
+  if ($('btn-finish-create').disabled) throw new Error('finish must enable after backup check + safety checklist');
   $('btn-finish-create').click();
   await waitFor(() => !$('screen-main').classList.contains('hidden'), 'main screen after create', 30000);
 
@@ -151,4 +155,17 @@ test('standalone: loads in jsdom, wallet creates, contributor toggle renders rul
   assert.ok($('contributor-status').classList.contains('hidden'), 'panel hides when toggled off');
   assert.equal(window.localStorage.getItem('kat-wallet-contributor-v1'), 'off');
   window.close();
+});
+
+test('M-1: the standalone refuses to run framed (frame-buster inlined)', () => {
+  // Regression: on the old code the standalone had no framing defence
+  // at all — its frame-ancestors 'none' lives in a <meta> tag, which
+  // browsers ignore, and a file opened from disk gets no HTTP header.
+  // The frame-buster in the inlined bundle is the protection here.
+  assert.match(html, /window\.top !== window\.self/, 'frame-buster must be inlined');
+  assert.match(html, /refuses to run inside a frame/, 'frame-buster must refuse with a clear error');
+  // The hash CSP must still match the inlined bytes AFTER the
+  // frame-buster changed the bundle (the builder re-hashes on rebuild).
+  const scriptHash = crypto.createHash('sha256').update(scriptMatch[1], 'utf8').digest('base64');
+  assert.ok(cspMatch[1].includes(`script-src 'sha256-${scriptHash}'`), 'script hash must match the inlined script incl. frame-buster');
 });

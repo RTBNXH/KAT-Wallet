@@ -51,12 +51,49 @@ export function generateMnemonic(strength = 128) {
   return bip39.generateMnemonic(strength); // crypto.getRandomValues in browser
 }
 
-export function validateMnemonic(mnemonic) {
-  return bip39.validateMnemonic(mnemonic.trim().toLowerCase().replace(/\s+/g, ' '));
+export function normalizeMnemonic(mnemonic) {
+  return String(mnemonic || '').trim().toLowerCase().replace(/\s+/g, ' ');
 }
 
-export function mnemonicToSeed(mnemonic) {
-  return bip39.mnemonicToSeedSync(mnemonic.trim().toLowerCase().replace(/\s+/g, ' '));
+export function validateMnemonic(mnemonic) {
+  return bip39.validateMnemonic(normalizeMnemonic(mnemonic));
+}
+
+// Import accepts exactly 12 or 24 words (the two sizes this wallet's
+// setup offers). bip39 itself also validates 15/18/21-word phrases;
+// those are refused at import so the UI never promises a size it does
+// not present. Returns the word count when valid, else 0.
+export function validImportWordCount(mnemonic) {
+  const words = normalizeMnemonic(mnemonic).split(' ').filter(Boolean);
+  if (words.length !== 12 && words.length !== 24) return 0;
+  return bip39.validateMnemonic(words.join(' ')) ? words.length : 0;
+}
+
+// Optional BIP39 passphrase (the "25th word"): a different passphrase
+// derives a completely different seed/accounts from the same phrase.
+// Empty string = no passphrase, byte-identical to the legacy behaviour.
+export function mnemonicToSeed(mnemonic, bip39Passphrase = '') {
+  return bip39.mnemonicToSeedSync(normalizeMnemonic(mnemonic), bip39Passphrase || '');
+}
+
+export function derivationPath(account = 0, change = 0, index = 0) {
+  return `m/86'/3001'/${account}'/${change}/${index}`;
+}
+
+// Password strength for the setup meter. Score 0..4 — length first
+// (the vault is PBKDF2-600k, so length is what an offline guesser
+// pays for), then character-class variety. Never logs the password.
+export function passwordStrength(password) {
+  const p = String(password || '');
+  if (!p) return { score: 0, label: 'Enter a password' };
+  let score = 0;
+  if (p.length >= 8) score++;
+  if (p.length >= 12) score++;
+  if (p.length >= 16) score++;
+  const classes = [/[a-z]/, /[A-Z]/, /[0-9]/, /[^A-Za-z0-9]/].filter((re) => re.test(p)).length;
+  if (classes >= 3 && p.length >= 10) score++;
+  score = Math.min(4, score);
+  return { score, label: ['Too weak', 'Weak', 'Fair', 'Strong', 'Very strong'][score] };
 }
 
 // ------------------------------------------------------- BIP86 Taproot keys
@@ -87,6 +124,39 @@ export function getReceiveAddress(seed, network, index = 0, account = 0) {
 
 export function getChangeAddress(seed, network, index = 0, account = 0) {
   return deriveTaproot(seed, network, { account, change: 1, index }).address;
+}
+
+// Address-only previews for setup / account discovery. Deliberately
+// strips private keys: a preview object can be rendered, compared, or
+// (in tests) printed without carrying spendable material.
+export function previewAccounts(seed, network, { startAccount = 0, count = 3, index = 0 } = {}) {
+  const out = [];
+  for (let i = 0; i < count; i++) {
+    const account = startAccount + i;
+    const k = deriveTaproot(seed, network, { account, change: 0, index });
+    out.push({ account, label: `Account ${account + 1}`, path: k.path, address: k.address, balance: 'UNKNOWN' });
+  }
+  return out;
+}
+
+// Live Taproot previews of one account across the three KAT networks.
+// Native SegWit / Nested SegWit / Legacy are NOT derived here — KAT is
+// Taproot-only in this wallet, and those rows are reported unavailable
+// rather than faked with a Bitcoin-format address.
+export function previewKatAddressTypes(seed, account = 0, index = 0) {
+  return [
+    { type: 'Taproot', network: 'KAT mainnet', hrp: 'kat', available: true, address: deriveTaproot(seed, NETWORKS.katMain, { account, change: 0, index }).address },
+    { type: 'Taproot', network: 'KAT testnet', hrp: 'tkat', available: true, address: deriveTaproot(seed, NETWORKS.katTest, { account, change: 0, index }).address },
+    { type: 'Taproot', network: 'KAT regtest', hrp: 'bcrt', available: true, address: deriveTaproot(seed, NETWORKS.katRegtest, { account, change: 0, index }).address },
+    { type: 'Native SegWit', network: 'KAT', hrp: null, available: false, address: null, reason: 'Unavailable — KAT wallets here are Taproot (BIP86) only; no Native SegWit address is derived.' },
+    { type: 'Nested SegWit', network: 'KAT', hrp: null, available: false, address: null, reason: 'Unavailable — KAT wallets here are Taproot (BIP86) only; no Nested SegWit address is derived.' },
+    { type: 'Legacy', network: 'KAT', hrp: null, available: false, address: null, reason: 'Unavailable — KAT wallets here are Taproot (BIP86) only; no Legacy address is derived.' },
+  ];
+}
+
+export function truncateAddress(address, head = 10, tail = 8) {
+  const a = String(address || '');
+  return a.length <= head + tail + 1 ? a : `${a.slice(0, head)}…${a.slice(-tail)}`;
 }
 
 export function isValidAddress(address, network) {
@@ -132,6 +202,62 @@ export async function decryptSeed(blobJson, password) {
   return Buffer.from(pt); // throws (OperationError) on wrong password — by design
 }
 
+// Vault payload (the PLAINTEXT inside the AES-GCM envelope above).
+// Legacy vaults encrypt the raw mnemonic string. New vaults encrypt a
+// JSON object so the optional BIP39 passphrase, chosen account, and
+// network travel inside the same encrypted blob — never in plaintext
+// storage, never logged. parseVaultPlaintext accepts BOTH, so every
+// existing user's vault keeps unlocking exactly as before; a legacy
+// vault simply has no passphrase and defaults to Account 1 / regtest.
+export const VAULT_KIND = 'kat-wallet-vault';
+
+export function serializeVault({ mnemonic, bip39Passphrase = '', account = 0, network = 'katRegtest' }) {
+  return JSON.stringify({
+    kind: VAULT_KIND, version: 2,
+    mnemonic: normalizeMnemonic(mnemonic),
+    bip39Passphrase: bip39Passphrase || '',
+    account: Number.isInteger(account) && account >= 0 ? account : 0,
+    network: ['katMain', 'katTest', 'katRegtest'].includes(network) ? network : 'katRegtest',
+  });
+}
+
+export function parseVaultPlaintext(text) {
+  const raw = String(text || '');
+  if (raw.trimStart().startsWith('{')) {
+    let obj = null;
+    try { obj = JSON.parse(raw); } catch { obj = null; }
+    if (obj && obj.kind === VAULT_KIND) {
+      if (obj.version !== 2) throw new Error('Unsupported vault payload version');
+      return {
+        mnemonic: normalizeMnemonic(obj.mnemonic),
+        bip39Passphrase: typeof obj.bip39Passphrase === 'string' ? obj.bip39Passphrase : '',
+        account: Number.isInteger(obj.account) && obj.account >= 0 ? obj.account : 0,
+        network: ['katMain', 'katTest', 'katRegtest'].includes(obj.network) ? obj.network : 'katRegtest',
+        legacy: false,
+      };
+    }
+    // A "{" plaintext that is not our JSON is not a legacy mnemonic
+    // either — fail closed instead of guessing.
+    throw new Error('Vault contents are not recognised.');
+  }
+  return { mnemonic: normalizeMnemonic(raw), bip39Passphrase: '', account: 0, network: 'katRegtest', legacy: true };
+}
+
+export async function encryptVault(vault, password) {
+  const plain = new TextEncoder().encode(serializeVault(vault));
+  try { return await encryptSeed(plain, password); }
+  finally { try { plain.fill(0); } catch { /* already dropped */ } }
+}
+
+export async function decryptVault(blobJson, password) {
+  const pt = await decryptSeed(blobJson, password); // throws on wrong password
+  try {
+    const vault = parseVaultPlaintext(new TextDecoder().decode(pt));
+    if (!validateMnemonic(vault.mnemonic)) throw new Error('Vault contents are not a valid phrase.');
+    return vault;
+  } finally { try { pt.fill(0); } catch { /* already dropped */ } }
+}
+
 // ------------------------------------------------------------- Taproot send
 // Builds + signs a key-path Taproot spend MANUALLY (no PSBT): the tx is
 // constructed with bitcoinjs-lib's Transaction class, the BIP341 sighash comes
@@ -142,8 +268,12 @@ export async function decryptSeed(blobJson, password) {
 // the bridge (scantxoutset): [{ txid, vout, value (satoshis), derivation }]
 // `derivation` is { account, change, index } for the input key. Returns the
 // signed raw transaction hex — the ONLY thing ever sent to the bridge.
-export function buildSignedTx({ network, seed, utxos, toAddress, amountSat, feeSat, protectedOutpoints = [], allowProtectedOutpoints = [], runestone = null, changeIndex = 0 }) {
+export function buildSignedTx({ network, seed, utxos, toAddress, amountSat, feeSat, protectedOutpoints = [], allowProtectedOutpoints = [], runestone = null, changeIndex = 0, account = 0 }) {
   if (!isValidAddress(toAddress, network)) throw new Error('Invalid destination address for ' + network.bech32);
+  // L-10: reject a dust destination up front — the node would refuse it at
+  // broadcast, so fail early with a clear error instead of late with a node
+  // error. Same 546-sat dust floor as validatePsbt / the change check.
+  if (amountSat < 546) throw new Error(`Destination amount ${amountSat} sats is dust (< 546 sats) — raise the amount`);
   const total = utxos.reduce((s, u) => s + u.value, 0);
   const changeSat = total - amountSat - feeSat;
   if (changeSat < 0) throw new Error(`Insufficient funds: have ${total}, need ${amountSat + feeSat}`);
@@ -174,7 +304,7 @@ export function buildSignedTx({ network, seed, utxos, toAddress, amountSat, feeS
     // RTW-07: change rotates — the caller passes the next unused change
     // index (tracked + persisted by the app, RTW-05). Default 0 preserves
     // the old behaviour for callers that manage no state (tests, harness).
-    const changeKey = deriveTaproot(seed, network, { account: 0, change: 1, index: changeIndex });
+    const changeKey = deriveTaproot(seed, network, { account, change: 1, index: changeIndex });
     tx.addOutput(changeKey.output, BigInt(changeSat));
   }
 
@@ -260,6 +390,15 @@ export function verifyTxAgainstIntent(hex, { network, toAddress, amountSat, feeS
   }
   if (changeAddress) {
     if (decoded.changeIndex < 0) errors.push(`no output pays the expected change address ${changeAddress}`);
+    // L-3: enumerate — every non-OP_RETURN output must be exactly the
+    // destination or the expected change address. The old code only ran
+    // the extra-output check when no change address was supplied, so with
+    // one the only backstop was fee arithmetic.
+    for (const o of decoded.outputsDetail) {
+      if (!o.isOpReturn && o.address !== toAddress && o.address !== changeAddress) {
+        errors.push(`unexpected extra output to ${o.address || '(unparsable script)'} (${o.valueSat} sats) — neither the destination nor change`);
+      }
+    }
   } else if (decoded.outputsDetail.some((o) => !o.isOpReturn && o.address !== toAddress && decoded.changeIndex < 0)) {
     errors.push('unexpected extra output that is neither the destination nor change');
   }
@@ -389,7 +528,7 @@ export function encipherRunestoneTransfer({ runeId, amount, output }) {
 // rune UTXO's sat value (the postage); the fee UTXO's remainder is change.
 // Refuses: an inscription on the same UTXO (move it with ord, not this
 // helper), a protected fee UTXO, or a non-positive rune amount.
-export function buildRuneSplitTx({ network, seed, runeUtxo, feeUtxo, toAddress, feeSat, runeId, runeAmount, protectedOutpoints = [], changeIndex = 0 }) {
+export function buildRuneSplitTx({ network, seed, runeUtxo, feeUtxo, toAddress, feeSat, runeId, runeAmount, protectedOutpoints = [], changeIndex = 0, account = 0 }) {
   if (!isValidAddress(toAddress, network)) throw new Error('Invalid destination address for ' + network.bech32);
   if (outpointKey(runeUtxo.txid, runeUtxo.vout) === outpointKey(feeUtxo.txid, feeUtxo.vout)) {
     throw new Error('Rune UTXO and fee UTXO must be different outpoints');
@@ -404,6 +543,12 @@ export function buildRuneSplitTx({ network, seed, runeUtxo, feeUtxo, toAddress, 
   if (feeUtxo.protected === true) {
     throw new Error('Fee UTXO is protected — a split must pay its fee from ordinary funds');
   }
+  // L-11: refuse a fee UTXO whose protection status is UNKNOWN, same as
+  // selectSpendableUtxos does — an unverified fee input could be a
+  // Rune/inscription holder spent as ordinary funds.
+  if (feeUtxo.protectionUnknown === true) {
+    throw new Error('Fee UTXO protection status is unknown — a split must pay its fee from verified ordinary funds');
+  }
   const locked = lockedOutpoints([feeUtxo], protectedOutpoints);
   if (locked.has(outpointKey(feeUtxo.txid, feeUtxo.vout))) {
     throw new Error('Fee UTXO is protected — a split must pay its fee from ordinary funds');
@@ -414,7 +559,7 @@ export function buildRuneSplitTx({ network, seed, runeUtxo, feeUtxo, toAddress, 
     network, seed,
     utxos: [runeUtxo, feeUtxo],
     toAddress, amountSat: runeUtxo.value, feeSat,
-    runestone, changeIndex,
+    runestone, changeIndex, account,
     protectedOutpoints,
     allowProtectedOutpoints: [outpointKey(runeUtxo.txid, runeUtxo.vout)],
   });
@@ -489,8 +634,11 @@ function psbtLockedSets(protectedOutpoints, allowProtectedOutpoints) {
 // and tapBip32Derivation (master fingerprint + path) so any signer can
 // tell which key an input belongs to. Returns { psbt, base64, hex,
 // feeSat, inputTotalSat, outputTotalSat, changeAddress }.
-export function buildPsbt({ network, seed, utxos, toAddress, amountSat, feeSat, changeIndex = 0, runestone = null, protectedOutpoints = [], allowProtectedOutpoints = [] }) {
+export function buildPsbt({ network, seed, utxos, toAddress, amountSat, feeSat, changeIndex = 0, runestone = null, protectedOutpoints = [], allowProtectedOutpoints = [], account = 0 }) {
   if (!isValidAddress(toAddress, network)) throw new Error('Invalid destination address for ' + network.bech32);
+  // L-10 (same guard as buildSignedTx): reject a dust destination up front
+  // instead of letting validatePsbt / the node refuse it later.
+  if (amountSat < 546) throw new Error(`Destination amount ${amountSat} sats is dust (< 546 sats) — raise the amount`);
   const total = utxos.reduce((s, u) => s + u.value, 0);
   const changeSat = total - amountSat - feeSat;
   if (changeSat < 0) throw new Error(`Insufficient funds: have ${total}, need ${amountSat + feeSat}`);
@@ -525,7 +673,7 @@ export function buildPsbt({ network, seed, utxos, toAddress, amountSat, feeSat, 
   if (runestone) psbt.addOutput({ script: runestone, value: 0n }); // OP_RETURN runestone: output 1, value 0
   let changeAddress = null;
   if (changeSat > 0) {
-    changeAddress = deriveTaproot(seed, network, { account: 0, change: 1, index: changeIndex }).address;
+    changeAddress = deriveTaproot(seed, network, { account, change: 1, index: changeIndex }).address;
     psbt.addOutput({ address: changeAddress, value: BigInt(changeSat) });
   }
   return { psbt, base64: psbt.toBase64(), hex: psbt.toHex(), feeSat, inputTotalSat: total, outputTotalSat: amountSat + changeSat, changeAddress };
@@ -544,20 +692,32 @@ export function signPsbt({ psbt, network, seed, utxos = [] }) {
   const byOutpoint = new Map((utxos || []).map((u) => [outpointKey(u.txid, u.vout), u.derivation]));
   const signed = [];
   const unsigned = [];
+  // L-2: "signed" counts an input that was already signed by SOMEONE — a
+  // PSBT holding only foreign signed inputs used to return "success" having
+  // signed nothing of ours. Track signedByUs separately: an already-signed
+  // input counts as ours only when its outpoint belongs to this wallet
+  // (a foreign party cannot produce a valid signature for our key, so an
+  // already-signed input on OUR outpoint was signed by us, earlier in the
+  // flow). Throw when zero of OUR inputs were signed, regardless of how
+  // many foreign signatures the PSBT carries.
+  let signedByUs = 0;
   p.txInputs.forEach((inp, i) => {
     const data = p.data.inputs[i];
+    const txid = Buffer.from(inp.hash).reverse().toString('hex');
+    const key = outpointKey(txid, inp.index);
+    const derivation = byOutpoint.get(key);
     if (data.tapKeySig || (data.tapScriptSig && data.tapScriptSig.length)) {
       signed.push(i); // already signed by someone — leave it alone
+      if (derivation) signedByUs++;
       return;
     }
-    const txid = Buffer.from(inp.hash).reverse().toString('hex');
-    const derivation = byOutpoint.get(outpointKey(txid, inp.index));
     if (!derivation) { unsigned.push(i); return; }
-    const key = deriveTaproot(seed, network, derivation);
-    p.signInput(i, tweakedKeypair(key)); // throws if the key cannot sign this input — fail loudly, never silently skip our own input
+    const keypair = deriveTaproot(seed, network, derivation);
+    p.signInput(i, tweakedKeypair(keypair)); // throws if the key cannot sign this input — fail loudly, never silently skip our own input
     signed.push(i);
+    signedByUs++;
   });
-  if (signed.length === 0) {
+  if (signedByUs === 0) {
     throw new Error('PSBT signing failed: no input could be signed — none of the inputs match a key in this wallet');
   }
   return { psbt: p, base64: p.toBase64(), hex: p.toHex(), signed, unsigned };
@@ -647,10 +807,12 @@ export function pickBackupCheckPositions(count = 3, wordCount = 12) {
     throw new Error('Backup check needs 1..wordCount positions');
   }
   const positions = [];
-  // Rejection sampling (bytes < 252, divisible by 12) — no modulo bias.
+  // Rejection sampling (bytes below the largest multiple of wordCount
+  // that fits in a byte; 252 for 12 words) — no modulo bias.
+  const limit = Math.floor(256 / wordCount) * wordCount;
   while (positions.length < count) {
     const b = crypto.getRandomValues(new Uint8Array(1))[0];
-    if (b >= 252) continue;
+    if (b >= limit) continue;
     const pos = b % wordCount;
     if (!positions.includes(pos)) positions.push(pos);
   }
@@ -659,7 +821,7 @@ export function pickBackupCheckPositions(count = 3, wordCount = 12) {
 
 export function checkBackupAnswers(mnemonic, positions, answers) {
   const words = String(mnemonic || '').trim().toLowerCase().replace(/\s+/g, ' ').split(' ');
-  if (words.length !== 12) return false;
+  if (words.length !== 12 && words.length !== 24) return false;
   if (!Array.isArray(positions) || !Array.isArray(answers) || positions.length !== answers.length) return false;
   return positions.every((p, i) => words[p] === String(answers[i] || '').trim().toLowerCase());
 }
@@ -685,7 +847,7 @@ export function shuffledCopy(items) {
 // discovery never silently treats a failed lookup as empty.
 export const GAP_LIMIT = 20;
 
-export async function findUsedAddresses({ deriveAddress, checkBalance }) {
+export async function findUsedAddresses({ deriveAddress, checkBalance, account = 0 }) {
   const entries = [];
   let lastReceiveIndex = -1;
   let lastChangeIndex = -1;
@@ -697,7 +859,7 @@ export async function findUsedAddresses({ deriveAddress, checkBalance }) {
       if (typeof balanceSat !== 'number' || !Number.isFinite(balanceSat) || balanceSat < 0) {
         throw new Error(`Balance lookup for ${address} returned an invalid value`);
       }
-      entries.push({ address, derivation: { account: 0, change, index }, balanceSat });
+      entries.push({ address, derivation: { account, change, index }, balanceSat });
       if (balanceSat > 0) {
         emptyRun = 0;
         if (change === 0) lastReceiveIndex = index; else lastChangeIndex = index;

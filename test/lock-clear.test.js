@@ -65,7 +65,7 @@ function bootDom({ beforeParse = null } = {}) {
   const { document } = window;
   try { window.crypto.subtle = webcrypto.subtle; } catch { Object.defineProperty(window.crypto, 'subtle', { value: webcrypto.subtle }); }
   window.fetch = stubFetch;
-  window.__BRIDGE_TOKEN__ = 'test-token';
+  window.prompt = () => 'test-token'; // L-12: answer the token prompt instead of the removed test hook
   window.confirm = () => true; // jsdom has no confirm(); wipe needs two yeses
   window.eval(bundle);
   return { dom, window, document, $: (id) => document.getElementById(id) };
@@ -95,6 +95,7 @@ test('backup verification: a wrong answer fails, re-picks, and the right answer 
   $('btn-create').click();
   $('create-pass').value = TEST_PASSWORD;
   $('create-pass2').value = TEST_PASSWORD;
+  $('local-only-check').checked = true;
   $('btn-gen').click();
   const spans = [...$('words').querySelectorAll('span')];
   const words = spans.map((s) => s.textContent.replace(/^\d+\./, ''));
@@ -115,6 +116,8 @@ test('backup verification: a wrong answer fails, re-picks, and the right answer 
   assert.equal($('btn-finish-create').disabled, true, 'finish must stay disabled after a failed check');
   // A fresh set is drawn — complete it correctly this time.
   completeBackupCheck($);
+  $('safety-check').checked = true;
+  $('safety-check').dispatchEvent(new window.Event('change', { bubbles: true }));
   $('wrote-down').checked = true;
   $('wrote-down').dispatchEvent(new window.Event('change', { bubbles: true }));
   assert.equal($('btn-finish-create').disabled, false, 'finish enables after the check passes on retry');
@@ -130,6 +133,7 @@ test('RTW-01: lock clears every phrase trace from the DOM; unlock still works', 
   $('btn-create').click();
   $('create-pass').value = TEST_PASSWORD;
   $('create-pass2').value = TEST_PASSWORD;
+  $('local-only-check').checked = true;
   $('btn-gen').click();
   assert.equal($('words').textContent.trim().length > 0, true, 'creation words should render');
   assert.equal($('words').querySelectorAll('span').length, 12);
@@ -140,13 +144,17 @@ test('RTW-01: lock clears every phrase trace from the DOM; unlock still works', 
   $('wrote-down').dispatchEvent(new window.Event('change', { bubbles: true }));
   assert.equal($('btn-finish-create').disabled, true, 'finish must stay disabled until the backup check passes');
   completeBackupCheck($);
-  assert.equal($('btn-finish-create').disabled, false, 'finish enables after the backup check passes');
+  assert.equal($('btn-finish-create').disabled, true, 'finish still needs the safety checklist');
+  $('safety-check').checked = true;
+  $('safety-check').dispatchEvent(new window.Event('change', { bubbles: true }));
+  assert.equal($('btn-finish-create').disabled, false, 'finish enables after backup check + safety checklist');
   $('btn-finish-create').click();
   await waitFor(() => !$('screen-main').classList.contains('hidden'), 'main screen after create');
   // Creation words must already be gone from the DOM after finish (RTW-01).
   assert.equal($('words').innerHTML, '', '#words must be cleared after wallet creation');
+  $('seed-pass').value = TEST_PASSWORD;
   $('btn-show-seed').click();
-  assert.equal($('seed-words').querySelectorAll('span').length, 12, 'seed panel should show the 12 words while open');
+  await waitFor(() => $('seed-words').querySelectorAll('span').length === 12, 'password-gated seed panel shows the 12 words');
   // Simulate a typed-but-unsubmitted restore phrase + send fields.
   $('restore-phrase').value = TEST_MNEMONIC;
   $('send-to').value = katAddr(0, 1);
@@ -179,13 +187,21 @@ test('RTW-01: wipe clears phrase traces and deletes the vault', async () => {
   $('btn-restore').click();
   $('restore-phrase').value = TEST_MNEMONIC;
   $('restore-pass').value = TEST_PASSWORD;
+  $('restore-pass2').value = TEST_PASSWORD;
   $('btn-do-restore').click();
   await waitFor(() => !$('screen-main').classList.contains('hidden'), 'main screen after restore');
+  $('seed-pass').value = TEST_PASSWORD;
   $('btn-show-seed').click();
-  assert.ok($('seed-words').textContent.includes('abandon'));
+  await waitFor(() => $('seed-words').textContent.includes('abandon'), 'password-gated seed panel shows the words');
+  // L-1: advance the receive index first, so there IS address-usage state
+  // to forget — a wipe must not leave it behind for the next wallet.
+  $('btn-new-addr').click();
+  $('btn-new-addr').click();
+  assert.ok(window.localStorage.getItem('kat-wallet-addr-state-v1'), 'address state should be persisted before wipe');
   $('btn-wipe').click(); // confirm stubbed to true, twice
   await waitFor(() => !$('screen-setup').classList.contains('hidden'), 'setup screen after wipe');
   assert.equal(window.localStorage.getItem(VAULT_KEY), null, 'vault must be deleted');
+  assert.equal(window.localStorage.getItem('kat-wallet-addr-state-v1'), null, 'L-1: address-usage state must be deleted by wipe');
   assert.equal($('seed-words').innerHTML, '');
   assert.equal($('words').innerHTML, '');
   assert.equal(document.body.textContent.includes(TEST_MNEMONIC), false, 'no phrase text may remain anywhere in the DOM after wipe');

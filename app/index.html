@@ -5,61 +5,134 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>KAT Wallet — regtest</title>
 <link rel="stylesheet" href="./styles.css">
-<!-- RTW-06: restrictive CSP (meta tag is the enforcement mechanism for
-     this static file — there is no server to send a header). The WASM
-     signer compiles from bytes decoded in-page, so script-src carries
-     'wasm-unsafe-eval'; no inline scripts, no inline styles, no remote
-     origins. -->
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self'; connect-src http://127.0.0.1:8787 http://localhost:8787; font-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'">
+<!-- RTW-06: restrictive CSP. The meta tag enforces every directive
+     EXCEPT frame-ancestors — browsers ignore frame-ancestors in a meta
+     tag (it only works as an HTTP header). Framing is stopped two other
+     ways: the bridge sends this same CSP as a real header when it serves
+     the app (src/bridge.js, M-1), and app/app.js refuses to run framed
+     (frame-buster, first statement). The WASM signer compiles from bytes
+     decoded in-page, so script-src carries 'wasm-unsafe-eval'; no inline
+     scripts, no inline styles, no remote origins.
+     Previews: inscription content is fetched via the bridge and rendered
+     from blob: URLs — images in an <img>, HTML/SVG in a sandboxed iframe
+     (sandbox="", no scripts, no same-origin), text as textContent. Hence
+     img-src and frame-src both carry blob: (required for the standalone
+     file, whose origin is opaque); the blob itself is never a fetched
+     remote resource. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' blob:; frame-src 'self' blob:; connect-src http://127.0.0.1:8787 http://localhost:8787; font-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'">
 </head>
 <body>
 <div class="wrap">
-  <h1><img class="logo-header" src="../assets/kat-emblem.png" alt="KAT token logo — black panther head on red with a cyan pulse line">KAT Wallet</h1>
-  <p><span class="badge">REGTEST — TEST COINS ONLY · NO REAL MONEY</span></p>
-  <p class="sub">Non-custodial. Your seed phrase never leaves this device. This test build talks only to the local bridge on your computer (127.0.0.1:8787).</p>
+  <header class="app-head">
+    <h1><img class="logo-header" src="../assets/kat-emblem.png" alt="KAT token logo — black panther head on red with a cyan pulse line">KAT Wallet</h1>
+    <p><span class="badge">REGTEST BRIDGE — TEST COINS ONLY · MAINNET IS PREVIEW-ONLY, NO REAL MONEY MOVES HERE</span></p>
+    <p class="sub">Non-custodial. Your seed phrase never leaves this device. Balances and sends use only the local bridge on your computer (127.0.0.1:8787); standalone, balances are UNKNOWN.</p>
+  </header>
   <div id="msg"></div>
 
   <!-- ============ SETUP (no vault yet) ============ -->
   <section id="screen-setup">
-    <div class="card">
-      <h2>Welcome</h2>
-      <p>Create a new wallet or restore one you already have. You will set a password that locks your seed on this device.</p>
+    <div class="card welcome">
+      <div class="kat-mark" aria-hidden="true">K</div>
+      <h2>Welcome to KAT Wallet</h2>
+      <p class="sub">Killah•Audio•Tools (KAT), Taproot only — derivation <span class="mono">m/86'/3001'/account'/0/0</span>. Create a new wallet or bring one you already have. Everything is generated and locked on this device.</p>
       <button id="btn-create">Create new wallet</button>
-      <button id="btn-restore" class="secondary">Restore from phrase</button>
+      <button id="btn-restore" class="secondary">I already have a wallet</button>
     </div>
+
     <div class="card hidden" id="create-box">
       <h2>Create wallet</h2>
-      <label>Password (locks your seed on this device)</label>
+      <p class="sub">Step 1 — set the password that locks your seed on this device.</p>
+      <label>Password</label>
       <input id="create-pass" type="password" autocomplete="new-password" placeholder="Choose a password">
-      <label>Repeat password</label>
+      <div class="strength"><div class="strength-bar" id="create-strength-bar"></div></div>
+      <p class="sub" id="create-strength">Enter a password</p>
+      <label>Confirm password</label>
       <input id="create-pass2" type="password" autocomplete="new-password" placeholder="Repeat password">
+      <p class="sub hidden" id="create-pass-match"></p>
+      <label class="toggle-row warn-row"><input type="checkbox" id="local-only-check"> I understand this password and seed exist <b>only on this device</b> — KAT Wallet cannot reset the password or recover the wallet for me.</label>
       <button id="btn-gen">Generate my 12 words</button>
       <div id="words-box" class="hidden">
-        <p><b>Write these 12 words down on paper, in order.</b> This is the only time they are shown. Anyone with these words can take your coins.</p>
-        <div class="words" id="words"></div>
+        <p class="sub">Step 2 — back up your recovery phrase.</p>
+        <p><b>Write these 12 words down on paper, in order.</b> Anyone with these words can take your coins. Never photograph, screenshot, or type them into a website.</p>
+        <div class="words blurred" id="words"></div>
+        <div class="btn-row">
+          <button id="btn-reveal-words" class="secondary" type="button">Reveal words</button>
+          <button id="btn-copy-words" class="secondary" type="button">Copy words</button>
+        </div>
+        <p class="sub">Copy puts the phrase on your clipboard, where other apps may read it — paper is safer. The words stay blurred until you reveal them.</p>
         <label class="toggle-row"><input type="checkbox" id="wrote-down"> I wrote the 12 words down</label>
         <div id="backup-check-box" class="hidden">
+          <p class="sub">Step 3 — verify your backup.</p>
           <p><b>Prove you saved them.</b> <span id="backup-check-prompt"></span> Tap the words below in that order — this is the only way in.</p>
-          <div class="words" id="backup-check-words"></div>
+          <div class="words pick-grid" id="backup-check-words"></div>
           <p class="sub" id="backup-check-status"></p>
         </div>
+        <h3>Your KAT addresses (live preview, Account 1)</h3>
+        <p class="sub">Derived on this device from the words above, <span class="mono">m/86'/3001'/0'/0/0</span>. Taproot only — other address types are unavailable, never faked.</p>
+        <div id="create-address-preview"><p class="sub">Generate your words to preview addresses.</p></div>
+        <h3>Safety &amp; UTXO checklist</h3>
+        <ul class="checklist">
+          <li>Paper backup stored offline; the phrase is never shared with anyone.</li>
+          <li>Check the network before receiving — kat1 (mainnet), tkat1 (testnet) and bcrt1 (regtest) are different networks.</li>
+          <li>Outputs holding Runes or inscriptions are protected UTXOs: ordinary sends never spend them, and unknown-status UTXOs block a send.</li>
+          <li>Mainnet is preview-only here until the outside audit and premine lock — do not send real funds to a preview address expecting this build to move them.</li>
+        </ul>
+        <label class="toggle-row"><input type="checkbox" id="safety-check"> I read the safety &amp; UTXO checklist</label>
         <button id="btn-finish-create" disabled>Finish — open my wallet</button>
       </div>
     </div>
+
     <div class="card hidden" id="restore-box">
-      <h2>Restore wallet</h2>
-      <label>Your 12 words, in order, separated by spaces</label>
-      <textarea id="restore-phrase" placeholder="word1 word2 … word12" autocapitalize="off" autocomplete="off" spellcheck="false"></textarea>
-      <label>New password (locks your seed on this device)</label>
-      <input id="restore-pass" type="password" autocomplete="new-password" placeholder="Choose a password">
-      <button id="btn-do-restore">Restore my wallet</button>
+      <h2>Import wallet</h2>
+      <div class="tabs">
+        <button id="import-tab-phrase" class="on" type="button">Recovery phrase</button>
+        <button id="import-tab-privkey" type="button">Private key</button>
+      </div>
+      <div id="import-privkey-box" class="hidden">
+        <div class="note"><b>Private-key import is unavailable.</b> This wallet does not accept, store, or derive from a raw private key — that path is pending the outside audit. Do not paste a private key here or anywhere else to “unlock” KAT. Use your 12- or 24-word recovery phrase instead.</div>
+      </div>
+      <div id="import-phrase-box">
+        <label>Your 12 or 24 words, in order, separated by spaces</label>
+        <textarea id="restore-phrase" placeholder="word1 word2 … word12" autocapitalize="off" autocomplete="off" spellcheck="false"></textarea>
+        <p class="sub" id="restore-phrase-status">Enter 12 or 24 words.</p>
+        <details class="derivation">
+          <summary>Derivation settings</summary>
+          <p class="sub">Taproot (BIP86), coin type 3001: <span class="mono" id="restore-path">m/86'/3001'/0'/0/0</span></p>
+          <label>Account</label>
+          <select id="restore-account">
+            <option value="0">Account 1</option>
+            <option value="1">Account 2</option>
+            <option value="2">Account 3</option>
+            <option value="3">Account 4</option>
+            <option value="4">Account 5</option>
+            <option value="5">Account 6</option>
+          </select>
+          <label>Optional BIP39 passphrase (the “25th word”)</label>
+          <input id="restore-bip39-pass" type="password" autocomplete="off" placeholder="Leave empty if you never set one">
+          <p class="sub">A passphrase derives a completely different wallet from the same phrase. If you set one when the wallet was created, enter it exactly; a wrong passphrase opens an empty wallet, not an error. It is stored only inside your encrypted vault on this device, never sent or logged. Lose it and the phrase alone will not recover those accounts.</p>
+        </details>
+        <h3>Account discovery</h3>
+        <p class="sub">Live address previews from your phrase. Balances are <b>UNKNOWN</b> until the wallet is imported and scanned through the local bridge — nothing is guessed.</p>
+        <div id="restore-accounts"><p class="sub">Enter a valid phrase to preview Account 1, 2 and 3.</p></div>
+        <button id="btn-scan-more-accounts" class="secondary" type="button">Scan more accounts</button>
+        <label>New password (locks your seed on this device)</label>
+        <input id="restore-pass" type="password" autocomplete="new-password" placeholder="Choose a password">
+        <div class="strength"><div class="strength-bar" id="restore-strength-bar"></div></div>
+        <p class="sub" id="restore-strength">Enter a password</p>
+        <label>Confirm password</label>
+        <input id="restore-pass2" type="password" autocomplete="new-password" placeholder="Repeat password">
+        <button id="btn-do-restore">Import my wallet</button>
+      </div>
     </div>
   </section>
 
   <!-- ============ UNLOCK (vault exists) ============ -->
   <section id="screen-unlock" class="hidden">
-    <div class="card">
+    <div class="card welcome">
+      <div class="kat-mark" aria-hidden="true">K</div>
       <h2>Unlock wallet</h2>
+      <p class="sub">Your encrypted vault is on this device. The password never leaves it.</p>
       <label>Password</label>
       <input id="unlock-pass" type="password" autocomplete="current-password" placeholder="Your wallet password">
       <button id="btn-unlock">Unlock</button>
@@ -69,63 +142,84 @@
 
   <!-- ============ MAIN WALLET ============ -->
   <section id="screen-main" class="hidden">
-    <div class="card">
+    <div class="card dashboard">
+      <div class="pill-row">
+        <button id="account-pill" class="pill" type="button">Account 1</button>
+        <button id="network-pill" class="pill" type="button">KAT Regtest · bcrt</button>
+      </div>
+      <button id="dash-addr" class="dash-addr mono" type="button" title="Copy full address">…</button>
+      <p class="sub" id="dash-path">m/86'/3001'/0'/0/0 · tap the address to copy it in full</p>
       <div class="row">
         <div>
           <div class="sub">KAT balance</div>
           <div class="big"><img class="logo-bal" src="../assets/kat-emblem.png" alt="KAT"><span id="bal-kat">…</span> <span class="unit">KAT</span></div>
         </div>
         <div>
-          <div class="sub">Bitcoin balance</div>
+          <div class="sub">Bitcoin regtest balance</div>
           <div class="big"><span id="bal-btc">…</span> <span class="unit">BTC</span></div>
         </div>
       </div>
       <p class="sub" id="sync-note">Test coins on the private regtest chains.</p>
+      <div class="btn-row">
+        <button id="btn-dash-receive" type="button">Receive</button>
+        <button id="btn-dash-send" class="secondary" type="button">Send</button>
+        <button id="btn-dash-utxos" class="secondary" type="button">UTXOs</button>
+      </div>
       <button id="btn-kat-details" class="secondary">KAT token details</button>
       <div id="kat-details" class="hidden">
         <img class="logo-detail" src="../assets/kat-emblem.png" alt="KAT token logo">
         <img class="logo-wordmark" src="../assets/kat-wordmark.jpg" alt="KAT wordmark — K.A.T. Killah Audio Tools">
         <div class="token-facts">
           <p><b>Killah•Audio•Tools</b> — ticker <b>KAT</b></p>
-          <p>Max supply: <b>21,000,000 KAT</b> (210,000 KAT premine sits inside it)</p>
+          <p>True spendable max: <b>20,999,987.541 KAT</b> (210,000 KAT premine sits inside it; genesis output is unspendable)</p>
           <p>Block time: <b>2.5 minutes</b> · Halving: every <b>840,000 blocks</b></p>
-          <p>Block reward starts at <b>12.375 KAT</b> — the subsidy schedule is set so the 21M total holds with the premine inside it.</p>
-          <p>Bitcoin fork with Ordinals + Runes built in, no smart contracts. Merged mining from day one.</p>
+          <p>Block reward starts at <b>12.375 KAT</b> — the subsidy schedule is set so the total holds with the premine inside it.</p>
+          <p>Bitcoin fork with Ordinals + Runes, no smart contracts. Direction locked 2026-12-13: RandomX standalone mining, no AuxPoW bridge. Mainnet stays NO-GO pending the premine lock and an outside audit — mainnet addresses here are previews only.</p>
         </div>
       </div>
       <button id="btn-refresh" class="secondary">Refresh balances</button>
     </div>
 
-    <div class="tabs">
+    <div class="tabs main-tabs">
       <button id="tab-receive" class="on">Receive</button>
       <button id="tab-send">Send</button>
-      <button id="tab-history">History</button>
-      <button id="tab-runes">Runes</button>
+      <button id="tab-utxos">UTXOs</button>
+      <button id="tab-runes">Tokens</button>
+      <button id="tab-inscriptions">Collectibles</button>
+      <button id="tab-history">Activity</button>
     </div>
 
     <div class="card" id="pane-receive">
       <h2>Receive</h2>
       <div class="tabs">
         <button id="recv-kat" class="on"><img class="logo-tab" src="../assets/kat-emblem.png" alt="">KAT</button>
-        <button id="recv-btc">Bitcoin</button>
+        <button id="recv-btc">Bitcoin regtest</button>
       </div>
-      <p class="sub">Give this address to whoever is sending you test coins. A new address is used each time you receive — this one is current.</p>
+      <p class="sub" id="recv-note">Give this address to whoever is sending you test coins. A new address is used each time you receive — this one is current.</p>
+      <div class="qr-box" id="qr-box"><b>QR unavailable</b><span>No QR library is bundled in this build, so no code is drawn — a fake QR would send coins to the wrong place. Copy the address below instead.</span></div>
       <div class="addr mono" id="recv-addr">…</div>
       <button id="btn-copy-addr" class="secondary">Copy address</button>
       <button id="btn-new-addr" class="secondary">Show next address</button>
+      <h3>KAT mainnet address (preview)</h3>
+      <p class="sub">Same wallet, coin type 3001. Use this kat1 address for premine and launch records. Do not send regtest coins here, and do not expect this build to move mainnet funds — mainnet is NO-GO pending audit.</p>
+      <div class="addr mono" id="kat-main-addr">…</div>
+      <button id="btn-copy-main-addr" class="secondary">Copy KAT mainnet address</button>
+      <h3>Address types</h3>
+      <div id="receive-address-types"><p class="sub">Unlock to preview address types.</p></div>
     </div>
 
     <div class="card hidden" id="pane-send">
       <h2>Send</h2>
       <div class="tabs">
         <button id="send-kat" class="on"><img class="logo-tab" src="../assets/kat-emblem.png" alt="">KAT</button>
-        <button id="send-btc">Bitcoin</button>
+        <button id="send-btc">Bitcoin regtest</button>
       </div>
+      <p class="sub" id="send-network-note">Regtest only: sends go through the local bridge to the private test chains. Mainnet/testnet sending is unavailable in this build.</p>
       <label>To address</label>
       <input id="send-to" placeholder="bcrt1p…" autocapitalize="off" autocomplete="off" spellcheck="false">
       <label>Amount</label>
       <input id="send-amount" inputmode="decimal" placeholder="0.00">
-      <p class="sub">Network fee: estimated from the node fee rate and the transaction size — the review screen shows the exact fee from the signed transaction. The transaction is signed on this device and only the signed transaction leaves it.</p>
+      <p class="sub">Network fee: estimated from the node fee rate and the transaction size — the review screen shows the exact fee from the signed transaction. The transaction is signed on this device and only the signed transaction leaves it. Protected or unknown-status UTXOs are never spent.</p>
       <button id="btn-review-send">Review send</button>
       <div id="send-review" class="hidden">
         <div class="note mono" id="send-summary"></div>
@@ -135,22 +229,58 @@
       <div id="send-result"></div>
     </div>
 
+    <div class="card hidden" id="pane-utxos">
+      <h2>UTXO management</h2>
+      <p class="sub">Your KAT regtest outputs, from the local bridge. Protected outputs hold a Rune or inscription and are locked; unknown-status outputs block sends. Manual freeze / coin-control selection is <b>unavailable</b> in this build — protection is automatic and cannot be overridden here.</p>
+      <div id="utxo-list"><p class="sub">UNKNOWN — open this tab with the local bridge running to list UTXOs.</p></div>
+      <button id="btn-refresh-utxos" class="secondary">Refresh UTXOs</button>
+    </div>
+
     <div class="card hidden" id="pane-history">
-      <h2>History</h2>
-      <p class="sub">All transactions this wallet knows about, newest first. (Watch-wallet history on regtest — the bridge rescans when a new address is added.)</p>
+      <h2>Activity</h2>
+      <p class="sub">All transactions this wallet knows about, newest first. (Watch-wallet history on regtest — the bridge rescans when a new address is added.) Standalone, activity is UNKNOWN.</p>
       <div id="history-list"><p class="sub">No transactions yet.</p></div>
-      <button id="btn-refresh-history" class="secondary">Refresh history</button>
+      <button id="btn-refresh-history" class="secondary">Refresh activity</button>
     </div>
 
     <div class="card hidden" id="pane-runes">
-      <h2>Runes &amp; inscriptions</h2>
+      <h2>Tokens — Runes</h2>
       <div id="runes-list"><p class="sub">Loading…</p></div>
       <p class="sub">KAT runes come from the local ord index — no balance here is real until the index says so, and none is invented. Bitcoin runes such as BAW need a Bitcoin ord index, which is not connected on regtest.</p>
-      <button id="btn-refresh-runes" class="secondary">Refresh runes</button>
+      <button id="btn-refresh-runes" class="secondary">Refresh tokens</button>
     </div>
 
-    <details class="card">
-      <summary>Advanced</summary>
+    <div class="card hidden" id="pane-inscriptions">
+      <h2>Collectibles — Inscriptions</h2>
+      <div id="inscriptions-list"><p class="sub">Loading…</p></div>
+      <div id="inscription-detail" class="hidden"></div>
+      <p class="sub">Inscriptions live on the local ord index — tap one to see its details and a preview. Every inscription here sits on a protected output: ordinary sends never spend it, and there is no way to send an inscription as ordinary funds from this wallet.</p>
+      <button id="btn-refresh-inscriptions" class="secondary">Refresh collectibles</button>
+    </div>
+
+    <details class="card" id="settings-panel">
+      <summary>Settings</summary>
+      <h3>Network</h3>
+      <label>KAT network (address derivation)</label>
+      <select id="settings-network">
+        <option value="katRegtest">KAT Regtest · bcrt — bridge, test coins</option>
+        <option value="katTest">KAT Testnet · tkat — address preview</option>
+        <option value="katMain">KAT Mainnet · kat — address preview only, NO-GO</option>
+      </select>
+      <p class="sub" id="settings-network-note">Regtest is the only network this build can read balances from or send on (local bridge). Testnet/mainnet switch the derived receive address and previews; balances there are UNKNOWN and sending is unavailable.</p>
+      <h3>Account</h3>
+      <label>Active account</label>
+      <select id="settings-account">
+        <option value="0">Account 1</option>
+        <option value="1">Account 2</option>
+        <option value="2">Account 3</option>
+        <option value="3">Account 4</option>
+        <option value="4">Account 5</option>
+      </select>
+      <p class="sub">Derivation: <span class="mono" id="settings-path">m/86'/3001'/0'/0/0</span> · Taproot only.</p>
+      <div id="settings-accounts"><p class="sub">Unlock to preview accounts.</p></div>
+      <h3>Address types</h3>
+      <div id="settings-address-types"><p class="sub">Unlock to preview address types.</p></div>
       <h3>Node status</h3>
       <div class="mono" id="node-status">…</div>
       <h3>Contributor mode</h3>
@@ -158,15 +288,30 @@
       <div class="note">Off by default. Turning this on lets a desktop computer help keep the KAT network running — it uses extra bandwidth and battery, and it does <b>not</b> make your phone a full node or a miner. Contributor rewards need a 1,000 KAT bond and are decided by the network rules, not by this wallet. A phone wallet earns perks only, never KAT rewards.</div>
       <div id="contributor-status" class="hidden"></div>
       <h3>Your seed phrase</h3>
-      <button id="btn-show-seed" class="secondary">Show my 12 words</button>
+      <p class="sub">Password-gated: enter your wallet password to reveal the phrase. Anyone with these words can take your coins.</p>
+      <label>Wallet password</label>
+      <input id="seed-pass" type="password" autocomplete="current-password" placeholder="Your wallet password">
+      <button id="btn-show-seed" class="secondary">Show my words</button>
       <div id="seed-box" class="hidden">
         <div class="words" id="seed-words"></div>
+        <p class="sub" id="seed-passphrase-note"></p>
         <button id="btn-hide-seed" class="secondary">Hide words</button>
       </div>
+      <h3>Export private key</h3>
+      <div class="note"><b>Unavailable.</b> Private-key export is not implemented and stays disabled pending the outside audit. Your recovery phrase (above, password-gated) is the only export this wallet offers.</div>
+      <button id="btn-export-privkey" class="secondary" disabled>Export private key — unavailable</button>
       <h3>Lock &amp; forget</h3>
       <button id="btn-lock" class="secondary">Lock wallet</button>
       <button id="btn-wipe" class="danger">Forget this wallet on this device</button>
     </details>
+
+    <nav class="bottom-nav" aria-label="Wallet">
+      <button id="nav-home" class="on" type="button">Home</button>
+      <button id="nav-tokens" type="button">Tokens</button>
+      <button id="nav-collectibles" type="button">Collectibles</button>
+      <button id="nav-activity" type="button">Activity</button>
+      <button id="nav-settings" type="button">Settings</button>
+    </nav>
   </section>
 </div>
 <script src="./bundle.js"></script>

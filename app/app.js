@@ -7,16 +7,37 @@
 import { Buffer } from 'buffer';
 globalThis.Buffer = Buffer; // bitcoinjs-lib needs Buffer in the browser
 import {
-  NETWORKS, generateMnemonic, validateMnemonic, mnemonicToSeed,
-  deriveTaproot, getChangeAddress, isValidAddress, encryptSeed, decryptSeed,
+  NETWORKS, generateMnemonic, validImportWordCount, normalizeMnemonic,
+  mnemonicToSeed, derivationPath, passwordStrength,
+  deriveTaproot, getChangeAddress, isValidAddress, encryptVault, decryptVault,
+  previewAccounts, previewKatAddressTypes, truncateAddress,
   verifyTxAgainstIntent, estimateFeeSat,
   buildPsbt, signPsbt, validatePsbt, finalizePsbt,
   pickBackupCheckPositions, checkBackupAnswers, shuffledCopy,
   checkProtectionGate, findUsedAddresses,
   selectSpendableUtxos, outpointKey,
 } from '../src/core.js';
+import {
+  fetchInscriptions, fetchInscriptionContent,
+  previewKind, previewContentType,
+} from '../src/inscriptions.js';
+
+// M-1: frame-buster. `frame-ancestors 'none'` in a <meta> CSP tag is
+// ignored by browsers — it only works as an HTTP header, which a file
+// opened from disk cannot have. So the app refuses to run framed: this
+// runs before any UI renders (and before any key or seed exists in
+// memory). When the bridge serves the app it ALSO sends the CSP as a real
+// header (see src/bridge.js) — belt and braces. In the jsdom harness
+// window.top === window.self, so this is a no-op there.
+if (typeof window !== 'undefined' && window.top !== window.self) {
+  document.body.innerHTML = '';
+  throw new Error('KAT Wallet refuses to run inside a frame');
+}
 
 const BRIDGE = 'http://127.0.0.1:8787';
+// Hosted/file standalone copies are address-only: never prompt for a bridge
+// token that cannot exist there. The local bridge UI is served from loopback.
+const BRIDGE_AVAILABLE = typeof location !== 'undefined' && ['127.0.0.1', 'localhost'].includes(location.hostname);
 const VAULT_KEY = 'kat-wallet-vault-v1';
 // RTW-05: plaintext address-usage state (see loadAddrState). localStorage
 // holds ONLY the encrypted vault plus these usage indices — never keys.
@@ -35,8 +56,19 @@ const fmt = (sats) => (sats / 1e8).toFixed(8).replace(/0+$/, '').replace(/\.$/, 
 
 let mnemonic = null; // in-memory only while unlocked; cleared on lock
 let seed = null;
+let bip39Passphrase = ''; // in-memory only; stored solely inside the encrypted vault
 let sendChain = 'kat';
 let recvChain = 'kat';
+// Active KAT account + display network. Regtest is the only network the
+// local bridge can read/send; testnet/mainnet switch derivation/preview
+// only (balances UNKNOWN, sending unavailable) — never faked.
+let currentAccount = 0;
+let katNetworkKey = 'katRegtest';
+const KAT_NETWORKS = {
+  katRegtest: { label: 'KAT Regtest', hrp: 'bcrt' },
+  katTest: { label: 'KAT Testnet', hrp: 'tkat' },
+  katMain: { label: 'KAT Mainnet', hrp: 'kat' },
+};
 // RTW-05: last-used receive index + next change index per chain, restored
 // from plaintext localStorage state (usage indices only — no keys).
 function loadAddrState() {
@@ -46,38 +78,85 @@ function saveAddrState(state) {
   try { localStorage.setItem(ADDR_STATE_KEY, JSON.stringify(state)); } catch { /* storage unavailable — indices stay in memory */ }
 }
 let addrState = loadAddrState();
-let recvIndex = { kat: addrState.kat?.recv ?? 0, btc: addrState.btc?.recv ?? 0 };
-let nextChangeIndex = { kat: addrState.kat?.nextChange ?? 0, btc: addrState.btc?.nextChange ?? 0 };
+if (Number.isInteger(addrState.account) && addrState.account >= 0) currentAccount = addrState.account;
+if (KAT_NETWORKS[addrState.network]) katNetworkKey = addrState.network;
+// Per-account receive/change indices. Legacy state ({kat,btc} only) is
+// Account 1's indices and keeps working untouched.
+let accountIndices = (addrState.accounts && typeof addrState.accounts === 'object') ? addrState.accounts : {};
+if (!accountIndices[currentAccount]) {
+  accountIndices[currentAccount] = {
+    kat: { recv: addrState.kat?.recv ?? 0, nextChange: addrState.kat?.nextChange ?? 0 },
+    btc: { recv: addrState.btc?.recv ?? 0, nextChange: addrState.btc?.nextChange ?? 0 },
+  };
+}
+let recvIndex = { kat: accountIndices[currentAccount].kat?.recv ?? 0, btc: accountIndices[currentAccount].btc?.recv ?? 0 };
+let nextChangeIndex = { kat: accountIndices[currentAccount].kat?.nextChange ?? 0, btc: accountIndices[currentAccount].btc?.nextChange ?? 0 };
 function persistAddrState() {
-  addrState = {
+  accountIndices[currentAccount] = {
     kat: { recv: recvIndex.kat, nextChange: nextChangeIndex.kat },
     btc: { recv: recvIndex.btc, nextChange: nextChangeIndex.btc },
   };
+  addrState = {
+    // Top-level kat/btc mirror the active account (legacy readers/tests).
+    kat: accountIndices[currentAccount].kat,
+    btc: accountIndices[currentAccount].btc,
+    account: currentAccount,
+    network: katNetworkKey,
+    accounts: accountIndices,
+  };
   saveAddrState(addrState);
+}
+function loadAccountIndices(account) {
+  const saved = accountIndices[account];
+  recvIndex = { kat: saved?.kat?.recv ?? 0, btc: saved?.btc?.recv ?? 0 };
+  nextChangeIndex = { kat: saved?.kat?.nextChange ?? 0, btc: saved?.btc?.nextChange ?? 0 };
 }
 let pendingSend = null;
 
+// L-8: password strength at creation. The vault is PBKDF2-600k, so a weak
+// password is the weakest link if localStorage is ever exfiltrated. The
+// 8-character floor stays (restores must keep opening old wallets); at
+// CREATION, passwords on the well-known weak list are refused outright and
+// anything under 12 characters gets a plain-language warning. The list is
+// a small curated set of the most commonly used passwords — it is not a
+// blocklist of everything weak, and it deliberately does not include the
+// test password ('correct-horse-battery-staple').
+const COMMON_PASSWORDS = new Set([
+  'password', 'password1', 'passw0rd', '123456', '12345678', '123456789',
+  '1234567890', '12345', '1234567', '123123', '123321', '1234', '111111',
+  '11111111', '000000', '00000000', '654321', '666666', '121212', '112233',
+  '555555', 'qwerty', 'qwerty123', 'qwertyuiop', 'abc123', '1q2w3e4r',
+  '1qaz2wsx', 'admin', 'letmein', 'welcome', 'welcome1', 'monkey', 'dragon',
+  'football', 'iloveyou', 'sunshine', 'master', '123qwe', 'aa123456',
+  'donald', 'freedom', 'whatever', 'trustno1', 'starwars', 'superman',
+  'michael', 'jordan', 'hunter', 'buster', 'soccer', 'harley', 'batman',
+  'andrew', 'tigger', 'george', 'shadow', 'cheese', 'pepper', 'killer',
+  'jessica', 'asdfgh', 'qazwsx', '123123123', 'charlie', 'thomas',
+]);
+function isCommonPassword(pass) {
+  return typeof pass === 'string' && COMMON_PASSWORDS.has(pass.trim().toLowerCase());
+}
+
 // RTW-04: per-launch bridge token. Prompted once per session, kept in
-// memory only — never written to localStorage or disk. The test harness
-// injects it via window.__BRIDGE_TOKEN__ (dev/test only).
+// memory only — never written to localStorage or disk. L-12: there is NO
+// test hook for the token in this file — the jsdom harness answers the
+// prompt (window.prompt stub) instead, so no test wiring ships in the
+// production bundle.
 let bridgeToken = null;
 function getBridgeToken() {
   if (bridgeToken) return bridgeToken;
-  if (typeof window !== 'undefined' && window.__BRIDGE_TOKEN__) {
-    bridgeToken = String(window.__BRIDGE_TOKEN__);
-    return bridgeToken;
-  }
   return null;
 }
 function promptBridgeToken() {
   try {
     const t = window.prompt('Bridge token (printed in the bridge console when it started):');
     if (t && t.trim()) bridgeToken = t.trim();
-  } catch { /* prompt unavailable (e.g. jsdom) — the test hook above is the way in */ }
+  } catch { /* prompt unavailable (e.g. jsdom without a stub) — the caller throws a clear error */ }
   return bridgeToken;
 }
 
 async function bridge(path, body) {
+  if (!BRIDGE_AVAILABLE) throw new Error('Bridge offline — standalone address mode. Balances and sends need the local bridge.');
   if (!getBridgeToken()) promptBridgeToken();
   const headers = { 'Content-Type': 'application/json' };
   if (bridgeToken) headers['X-Bridge-Token'] = bridgeToken;
@@ -110,11 +189,16 @@ function hasVault() { try { return !!localStorage.getItem(VAULT_KEY); } catch { 
 function clearSensitiveUI() {
   draftMnemonic = null;
   if (seed) { try { seed.fill(0); } catch { /* non-Buffer seed — drop the reference */ } }
-  mnemonic = null; seed = null; pendingSend = null;
-  for (const id of ['words', 'seed-words']) { const el = $(id); if (el) el.innerHTML = ''; }
-  for (const id of ['restore-phrase', 'create-pass', 'create-pass2', 'restore-pass', 'unlock-pass', 'send-to', 'send-amount']) {
+  mnemonic = null; seed = null; bip39Passphrase = ''; pendingSend = null;
+  for (const id of ['words', 'seed-words', 'create-address-preview', 'restore-accounts', 'settings-accounts', 'settings-address-types', 'receive-address-types']) { const el = $(id); if (el) el.innerHTML = ''; }
+  for (const id of ['restore-phrase', 'create-pass', 'create-pass2', 'restore-pass', 'restore-pass2', 'restore-bip39-pass', 'unlock-pass', 'seed-pass', 'send-to', 'send-amount']) {
     const el = $(id); if (el) el.value = '';
   }
+  for (const id of ['local-only-check', 'safety-check']) { const el = $(id); if (el) el.checked = false; }
+  const wordsEl = $('words'); if (wordsEl) wordsEl.classList.add('blurred');
+  const revealBtn = $('btn-reveal-words'); if (revealBtn) revealBtn.textContent = 'Reveal words';
+  const spn = $('seed-passphrase-note'); if (spn) spn.textContent = '';
+  for (const id of ['dash-addr', 'recv-addr', 'kat-main-addr']) { const el = $(id); if (el) { el.textContent = '…'; delete el.dataset.full; } }
   for (const id of ['words-box', 'seed-box', 'send-review', 'create-box', 'restore-box']) {
     const el = $(id); if (el) el.classList.add('hidden');
   }
@@ -145,7 +229,42 @@ let backupPositions = [];
 let backupPicks = [];
 let backupVerified = false;
 function updateFinishButton() {
-  $('btn-finish-create').disabled = !($('wrote-down').checked && backupVerified);
+  $('btn-finish-create').disabled = !($('wrote-down').checked && backupVerified && $('safety-check').checked && $('local-only-check').checked);
+}
+// Strength meter + match hint, shared by create/import password fields.
+function wireStrength(passId, barId, labelId) {
+  const update = () => {
+    const { score, label } = passwordStrength($(passId).value);
+    $(barId).className = 'strength-bar' + (score ? ' s' + score : '');
+    $(labelId).textContent = $(passId).value ? `Password strength: ${label}` : 'Enter a password';
+  };
+  $(passId).addEventListener('input', update);
+  update();
+}
+wireStrength('create-pass', 'create-strength-bar', 'create-strength');
+wireStrength('restore-pass', 'restore-strength-bar', 'restore-strength');
+function wireMatch(passId, pass2Id, hintId) {
+  const update = () => {
+    const a = $(passId).value, b = $(pass2Id).value, hint = $(hintId);
+    if (!hint) return;
+    if (!b) { hint.classList.add('hidden'); hint.textContent = ''; return; }
+    hint.classList.remove('hidden');
+    hint.textContent = a === b ? 'Passwords match.' : 'Passwords do not match yet.';
+  };
+  $(passId).addEventListener('input', update);
+  $(pass2Id).addEventListener('input', update);
+}
+wireMatch('create-pass', 'create-pass2', 'create-pass-match');
+// Address-type preview rows (Taproot live per KAT network; Native /
+// Nested / Legacy honestly unavailable — never a faked address).
+function addressTypeRows(seedBytes, account) {
+  return previewKatAddressTypes(seedBytes, account).map((r) => r.available
+    ? `<div class="preview-row"><div class="meta"><b>${escapeHtml(r.type)}</b><span>${escapeHtml(r.network)} · ${escapeHtml(r.hrp)}1…</span></div><div class="addr-line mono">${escapeHtml(r.address)}</div></div>`
+    : `<div class="preview-row"><div class="meta"><b>${escapeHtml(r.type)}</b><span>KAT</span></div><div class="addr-line unavailable">${escapeHtml(r.reason)}</div></div>`).join('');
+}
+function accountRows(seedBytes, network, startAccount, count) {
+  return previewAccounts(seedBytes, network, { startAccount, count }).map((a) =>
+    `<div class="preview-row"><div class="meta"><b>${escapeHtml(a.label)}</b><span class="mono">${escapeHtml(a.path)}</span></div><div class="addr-line"><div class="mono">${escapeHtml(a.address)}</div><div class="bal">Balance: UNKNOWN</div></div></div>`).join('');
 }
 function startBackupCheck() {
   backupPositions = pickBackupCheckPositions();
@@ -165,7 +284,13 @@ $('backup-check-words').addEventListener('click', (e) => {
   if (!btn || backupVerified || backupPicks.length >= 3) return;
   const word = btn.getAttribute('data-word');
   backupPicks.push(word);
-  btn.disabled = true;
+  // F-1: the button is marked picked but NOT disabled — a mnemonic can
+  // contain the same word twice, and the backup check can ask for it
+  // twice. Disabling the button made that check unpassable (and flaked
+  // the lock-clear test whenever a random phrase had a duplicate word).
+  // Re-tapping the same button just picks the same word again, which the
+  // by-value check handles correctly; the picks-length guard below still
+  // stops a fourth pick.
   btn.classList.add('picked');
   $('backup-check-status').textContent = `Picked ${backupPicks.length} of 3: ${backupPicks.join(' · ')}`;
   if (backupPicks.length < 3) return;
@@ -181,17 +306,50 @@ $('backup-check-words').addEventListener('click', (e) => {
   }
 });
 $('btn-create').onclick = () => { $('create-box').classList.remove('hidden'); $('restore-box').classList.add('hidden'); };
-$('btn-restore').onclick = () => { $('restore-box').classList.remove('hidden'); $('create-box').classList.add('hidden'); };
+$('btn-restore').onclick = () => { $('restore-box').classList.remove('hidden'); $('create-box').classList.add('hidden'); updateRestorePreview(); };
 $('wrote-down').onchange = () => { updateFinishButton(); };
+$('safety-check').onchange = () => { updateFinishButton(); };
+$('local-only-check').onchange = () => { updateFinishButton(); };
+$('btn-reveal-words').onclick = () => {
+  const blurred = $('words').classList.toggle('blurred');
+  $('btn-reveal-words').textContent = blurred ? 'Reveal words' : 'Hide words';
+};
+$('btn-copy-words').onclick = async () => {
+  if (!draftMnemonic) return showErr('Generate your words first.');
+  try { await navigator.clipboard.writeText(draftMnemonic); showOk('Words copied — clear your clipboard after writing them down. Paper is safer.'); }
+  catch { showErr('Copy failed — reveal the words and write them down instead.'); }
+};
+// Import tabs: phrase is real; private-key import is honestly unavailable.
+$('import-tab-phrase').onclick = () => {
+  $('import-tab-phrase').classList.add('on'); $('import-tab-privkey').classList.remove('on');
+  $('import-phrase-box').classList.remove('hidden'); $('import-privkey-box').classList.add('hidden');
+};
+$('import-tab-privkey').onclick = () => {
+  $('import-tab-privkey').classList.add('on'); $('import-tab-phrase').classList.remove('on');
+  $('import-privkey-box').classList.remove('hidden'); $('import-phrase-box').classList.add('hidden');
+};
 
 $('btn-gen').onclick = async () => {
   clearMsg();
   const p1 = $('create-pass').value, p2 = $('create-pass2').value;
   if (!p1 || p1.length < 8) return showErr('Choose a password of at least 8 characters.');
   if (p1 !== p2) return showErr('The two passwords do not match.');
+  if (!$('local-only-check').checked) return showErr('Tick the local-only warning first — this password and seed exist only on this device.');
+  // L-8: refuse a well-known weak password at creation (not at restore —
+  // an old wallet must still open with the password it was created with).
+  if (isCommonPassword(p1)) return showErr('That password is one of the most commonly used passwords — pick a stronger one that only you would know.');
   draftMnemonic = generateMnemonic();
   $('words').innerHTML = draftMnemonic.split(' ').map((w, i) => `<span><b>${i + 1}.</b>${escapeHtml(w)}</span>`).join('');
+  $('words').classList.add('blurred'); // reveal is an explicit tap
+  $('btn-reveal-words').textContent = 'Reveal words';
   $('words-box').classList.remove('hidden');
+  // Live KAT Taproot previews from the draft seed (account 1, index 0).
+  const draftSeed = mnemonicToSeed(draftMnemonic);
+  try { $('create-address-preview').innerHTML = addressTypeRows(draftSeed, 0); }
+  finally { try { draftSeed.fill(0); } catch { /* dropped */ } }
+  // L-8: plain-language warning for a short password — 12+ characters is
+  // much harder to guess. Warning only; the wallet still creates.
+  if (p1.length < 12) showOk('Heads up: a password under 12 characters is much easier to guess. Use 12 or more if you can — you can still change it later by restoring with a new password.');
   // Backup verification: the finish button stays disabled until the user
   // proves they saved the words (tap 3 in order) AND ticks the checkbox.
   startBackupCheck();
@@ -202,34 +360,79 @@ $('btn-finish-create').onclick = async () => {
   if (!backupVerified) return showErr('Tap the 3 words in order first — that proves you saved them.');
   try {
     const pass = $('create-pass').value;
-    // Vault the ENCRYPTED mnemonic (not the seed): the words must be
-    // showable again after a later unlock, and the seed re-derives from them.
-    const blob = await encryptSeed(new TextEncoder().encode(draftMnemonic), pass);
+    // L-8: re-check here — the password field can change between
+    // generation and finish. Same rule as btn-gen: creation only.
+    if (isCommonPassword(pass)) return showErr('That password is one of the most commonly used passwords — pick a stronger one that only you would know.');
+    if (!$('local-only-check').checked || !$('safety-check').checked) return showErr('Tick the local-only warning and the safety checklist first.');
+    // Vault JSON inside the same AES-GCM envelope (legacy string vaults
+    // still unlock — see parseVaultPlaintext). New wallets start at
+    // Account 1 on regtest with no BIP39 passphrase.
+    const blob = await encryptVault({ mnemonic: draftMnemonic, bip39Passphrase: '', account: 0, network: 'katRegtest' }, pass);
     localStorage.setItem(VAULT_KEY, blob);
-    mnemonic = draftMnemonic; draftMnemonic = null; seed = mnemonicToSeed(mnemonic);
+    mnemonic = draftMnemonic; draftMnemonic = null; bip39Passphrase = '';
+    currentAccount = 0; katNetworkKey = 'katRegtest'; loadAccountIndices(0); persistAddrState();
+    seed = mnemonicToSeed(mnemonic);
     $('create-pass').value = ''; $('create-pass2').value = '';
     // RTW-01: the words were shown once for write-down — once the wallet
     // exists they must not linger in the DOM behind the setup screen.
     $('words').innerHTML = ''; $('words-box').classList.add('hidden');
-    $('wrote-down').checked = false; $('btn-finish-create').disabled = true;
+    $('create-address-preview').innerHTML = '';
+    $('wrote-down').checked = false; $('safety-check').checked = false; $('local-only-check').checked = false;
+    $('btn-finish-create').disabled = true;
     enterMain();
     showOk('Wallet created. Your 12 words are locked on this device with your password.');
   } catch (e) { showErr('Could not create wallet: ' + e.message); }
 };
 
+// Import preview: live phrase validation + Account 1/2/3 discovery
+// previews (UNKNOWN balances — no scan has run) from phrase + optional
+// BIP39 passphrase. The draft seed is zeroed after deriving previews.
+let restorePreviewCount = 3;
+function updateRestorePreview() {
+  const phrase = normalizeMnemonic($('restore-phrase').value);
+  const count = phrase ? validImportWordCount(phrase) : 0;
+  const words = phrase ? phrase.split(' ').length : 0;
+  $('restore-phrase-status').textContent = !phrase
+    ? 'Enter 12 or 24 words.'
+    : count ? `Valid ${count}-word phrase.` : `${words} word(s) — not a valid 12- or 24-word phrase yet. Check spelling and order.`;
+  const account = parseInt($('restore-account').value, 10) || 0;
+  $('restore-path').textContent = derivationPath(account);
+  if (!count) {
+    $('restore-accounts').innerHTML = '<p class="sub">Enter a valid phrase to preview Account 1, 2 and 3.</p>';
+    return;
+  }
+  const draftSeed = mnemonicToSeed(phrase, $('restore-bip39-pass').value);
+  try { $('restore-accounts').innerHTML = accountRows(draftSeed, NETWORKS.katMain, 0, restorePreviewCount); }
+  finally { try { draftSeed.fill(0); } catch { /* dropped */ } }
+}
+for (const id of ['restore-phrase', 'restore-bip39-pass']) $(id).addEventListener('input', updateRestorePreview);
+$('restore-account').addEventListener('change', updateRestorePreview);
+$('btn-scan-more-accounts').onclick = () => { restorePreviewCount += 3; updateRestorePreview(); };
+
 $('btn-do-restore').onclick = async () => {
   clearMsg();
-  const phrase = $('restore-phrase').value.trim().toLowerCase().replace(/\s+/g, ' ');
+  const phrase = normalizeMnemonic($('restore-phrase').value);
   const pass = $('restore-pass').value;
-  if (!validateMnemonic(phrase)) return showErr('Those words are not a valid 12-word phrase. Check the spelling and order.');
+  const pass2 = $('restore-pass2').value;
+  const account = parseInt($('restore-account').value, 10) || 0;
+  if (!validImportWordCount(phrase)) return showErr('Those words are not a valid 12- or 24-word phrase. Check the spelling and order.');
   if (!pass || pass.length < 8) return showErr('Choose a password of at least 8 characters.');
+  if (pass !== pass2) return showErr('The two passwords do not match.');
+  if (isCommonPassword(pass)) return showErr('That password is one of the most commonly used passwords — pick a stronger one that only you would know.');
   try {
-    const blob = await encryptSeed(new TextEncoder().encode(phrase), pass);
+    // The BIP39 passphrase (if any) is stored ONLY inside the encrypted
+    // vault JSON — never in plaintext storage, never logged.
+    const bip39Pass = $('restore-bip39-pass').value;
+    const blob = await encryptVault({ mnemonic: phrase, bip39Passphrase: bip39Pass, account, network: 'katRegtest' }, pass);
     localStorage.setItem(VAULT_KEY, blob);
-    mnemonic = phrase; seed = mnemonicToSeed(mnemonic);
-    $('restore-phrase').value = ''; $('restore-pass').value = '';
+    mnemonic = phrase; bip39Passphrase = bip39Pass;
+    currentAccount = account; katNetworkKey = 'katRegtest';
+    loadAccountIndices(account); persistAddrState();
+    seed = mnemonicToSeed(mnemonic, bip39Passphrase);
+    $('restore-phrase').value = ''; $('restore-pass').value = ''; $('restore-pass2').value = ''; $('restore-bip39-pass').value = '';
+    $('restore-accounts').innerHTML = '';
     enterMain();
-    showOk('Wallet restored.');
+    showOk(`Wallet imported — Account ${account + 1} (${derivationPath(account)}).`);
   } catch (e) { showErr('Could not restore wallet: ' + e.message); }
 };
 
@@ -238,10 +441,19 @@ $('btn-unlock').onclick = async () => {
   clearMsg();
   const pass = $('unlock-pass').value;
   try {
-    const pt = await decryptSeed(localStorage.getItem(VAULT_KEY), pass);
-    mnemonic = new TextDecoder().decode(pt);
-    if (!validateMnemonic(mnemonic)) throw new Error('Vault contents are not a valid phrase.');
-    seed = mnemonicToSeed(mnemonic);
+    // decryptVault accepts BOTH vault payloads: new JSON (mnemonic +
+    // optional BIP39 passphrase + account/network) and the legacy raw
+    // mnemonic string every existing user has. Nobody is wiped or
+    // migrated without their password.
+    const vault = await decryptVault(localStorage.getItem(VAULT_KEY), pass);
+    mnemonic = vault.mnemonic;
+    bip39Passphrase = vault.bip39Passphrase;
+    // Plaintext address state (indices/account/network only) wins when
+    // present — it tracks switches made after creation; otherwise the
+    // vault's creation-time account/network apply.
+    if (!Number.isInteger(addrState.account)) { currentAccount = vault.account; loadAccountIndices(currentAccount); }
+    if (!KAT_NETWORKS[addrState.network]) katNetworkKey = vault.network;
+    seed = mnemonicToSeed(mnemonic, bip39Passphrase);
     $('unlock-pass').value = '';
     enterMain();
   } catch (e) { showErr('Wrong password, or the vault is damaged. (' + e.message + ')'); }
@@ -252,6 +464,17 @@ async function wipeWallet() {
   if (!confirm('Forget this wallet on THIS device? The encrypted vault is deleted. You can only get the wallet back with your 12 words.')) return;
   if (!confirm('Are you sure? Without the 12 words there is no way back.')) return;
   localStorage.removeItem(VAULT_KEY);
+  // L-1: wipe also forgets the plaintext address-usage state — otherwise
+  // a fresh wallet created after a wipe inherits the old wallet's
+  // receive/change indices (the receive screen would start at a high
+  // index) and its usage pattern leaks to anyone reading localStorage.
+  localStorage.removeItem(ADDR_STATE_KEY);
+  addrState = {};
+  accountIndices = {};
+  currentAccount = 0; katNetworkKey = 'katRegtest';
+  recvIndex = { kat: 0, btc: 0 };
+  nextChangeIndex = { kat: 0, btc: 0 };
+  discoveredCache = {}; discoveredInflight = {};
   lock();
   showScreen('setup');
   showOk('Wallet forgotten on this device. Your 12 words still restore it anywhere.');
@@ -263,20 +486,96 @@ $('btn-lock').onclick = () => { lock(); showOk('Wallet locked.'); };
 // ------------------------------------------------------------- main screen
 function enterMain() {
   showScreen('main');
+  syncSettingsControls();
   showRecvAddr(); // pure derivation — show it immediately, don't wait on the node
   restoreContributorToggle(); // contributor preference (off by default) + status, if on
   refreshAll();
 }
 
+// Dashboard pills + truncated copy address + settings previews. All
+// derivations are live from the unlocked seed for the active account.
+function renderDashboard() {
+  if (!seed) return;
+  const netInfo = KAT_NETWORKS[katNetworkKey];
+  $('account-pill').textContent = `Account ${currentAccount + 1}`;
+  $('network-pill').textContent = `${netInfo.label} · ${netInfo.hrp}`;
+  const dashAddr = deriveTaproot(seed, NETWORKS[katNetworkKey], { account: currentAccount, change: 0, index: recvIndex.kat }).address;
+  $('dash-addr').textContent = truncateAddress(dashAddr);
+  $('dash-addr').dataset.full = dashAddr;
+  $('dash-path').textContent = `${derivationPath(currentAccount, 0, recvIndex.kat)} · tap the address to copy it in full`;
+  $('settings-path').textContent = derivationPath(currentAccount);
+  $('settings-accounts').innerHTML = accountRows(seed, NETWORKS.katMain, 0, 3);
+  $('settings-address-types').innerHTML = addressTypeRows(seed, currentAccount);
+  $('receive-address-types').innerHTML = addressTypeRows(seed, currentAccount);
+}
+function syncSettingsControls() {
+  $('settings-network').value = katNetworkKey;
+  const sel = $('settings-account');
+  if (![...sel.options].some((o) => Number(o.value) === currentAccount)) {
+    const opt = document.createElement('option');
+    opt.value = String(currentAccount); opt.textContent = `Account ${currentAccount + 1}`;
+    sel.appendChild(opt);
+  }
+  sel.value = String(currentAccount);
+}
+$('dash-addr').onclick = async () => {
+  const full = $('dash-addr').dataset.full;
+  if (!full) return;
+  try { await navigator.clipboard.writeText(full); showOk('Address copied.'); } catch { showErr('Copy failed — use the Receive tab to copy the full address.'); }
+};
+$('account-pill').onclick = () => { $('settings-panel').open = true; $('settings-account').focus(); };
+$('network-pill').onclick = () => { $('settings-panel').open = true; $('settings-network').focus(); };
+$('settings-account').onchange = () => {
+  const next = parseInt($('settings-account').value, 10) || 0;
+  if (next === currentAccount) return;
+  persistAddrState(); // save the outgoing account's indices first
+  currentAccount = next;
+  loadAccountIndices(next);
+  persistAddrState();
+  discoveredCache = {}; // discovery is per account — never reuse another account's scan
+  showRecvAddr();
+  refreshAll();
+  showOk(`Switched to Account ${next + 1} (${derivationPath(next)}). Balances re-scan through the bridge; standalone they stay UNKNOWN.`);
+};
+$('settings-network').onchange = () => {
+  katNetworkKey = KAT_NETWORKS[$('settings-network').value] ? $('settings-network').value : 'katRegtest';
+  persistAddrState();
+  showRecvAddr();
+  refreshAll();
+  showOk(katNetworkKey === 'katRegtest'
+    ? 'KAT Regtest — bridge balances and sends enabled (test coins).'
+    : `${KAT_NETWORKS[katNetworkKey].label} — address preview only. Balances UNKNOWN, sending unavailable in this build.`);
+};
+$('btn-dash-receive').onclick = () => setTab('receive');
+$('btn-dash-send').onclick = () => setTab('send');
+$('btn-dash-utxos').onclick = () => setTab('utxos');
+
 function setTab(name) {
-  for (const t of ['receive', 'send', 'history', 'runes']) {
+  for (const t of ['receive', 'send', 'utxos', 'history', 'runes', 'inscriptions']) {
     $('tab-' + t).classList.toggle('on', t === name);
     $('pane-' + t).classList.toggle('hidden', t !== name);
   }
+  // Bottom nav mirrors the same panes: Tokens=Runes, Collectibles=
+  // Inscriptions, Activity=History, Home=Receive/Send/UTXOs.
+  const navFor = { receive: 'nav-home', send: 'nav-home', utxos: 'nav-home', runes: 'nav-tokens', inscriptions: 'nav-collectibles', history: 'nav-activity' };
+  for (const n of ['nav-home', 'nav-tokens', 'nav-collectibles', 'nav-activity', 'nav-settings']) {
+    $(n).classList.toggle('on', n === navFor[name]);
+  }
   if (name === 'history') refreshHistory();
   if (name === 'runes') refreshRunes();
+  if (name === 'inscriptions') refreshInscriptions();
+  if (name === 'utxos') refreshUtxos();
 }
-for (const t of ['receive', 'send', 'history', 'runes']) $('tab-' + t).onclick = () => setTab(t);
+for (const t of ['receive', 'send', 'utxos', 'history', 'runes', 'inscriptions']) $('tab-' + t).onclick = () => setTab(t);
+$('nav-home').onclick = () => setTab('receive');
+$('nav-tokens').onclick = () => setTab('runes');
+$('nav-collectibles').onclick = () => setTab('inscriptions');
+$('nav-activity').onclick = () => setTab('history');
+$('nav-settings').onclick = () => {
+  for (const n of ['nav-home', 'nav-tokens', 'nav-collectibles', 'nav-activity', 'nav-settings']) $(n).classList.toggle('on', n === 'nav-settings');
+  $('settings-panel').open = true;
+  $('settings-panel').scrollIntoView({ behavior: 'smooth', block: 'start' });
+};
 
 function setChain(kind, chain) {
   if (kind === 'send') { sendChain = chain; $('send-kat').classList.toggle('on', chain === 'kat'); $('send-btc').classList.toggle('on', chain === 'btc'); }
@@ -292,9 +591,11 @@ $('recv-btc').onclick = () => setChain('recv', 'btc');
 // last-used receive index after a reload. Results are cached per chain for
 // the session; pass force to re-scan (balances refresh does). The last-used
 // receive index is persisted (plaintext usage state — see ADDR_STATE_KEY).
-let discoveredCache = { kat: null, btc: null };
-let discoveredInflight = { kat: null, btc: null };
+let discoveredCache = {};
+let discoveredInflight = {};
 async function discoverAddresses(chain, { force = false } = {}) {
+  const accountAtStart = currentAccount; // a mid-scan account switch must not mix derivations
+  const cacheKey = `${chain}:${accountAtStart}`;
   // Serialise discoveries per chain. A force refresh must NEVER join an
   // in-flight discovery started before the event it wants to see (e.g. the
   // confirm handler's refresh, started before a block was mined): joining
@@ -304,29 +605,30 @@ async function discoverAddresses(chain, { force = false } = {}) {
   // in-flight one (it only needs cached-ish data). This also stops
   // duplicate ~45-call bursts from hitting the node at once.
   for (;;) {
-    if (discoveredCache[chain] && !force) return discoveredCache[chain];
-    if (discoveredInflight[chain]) {
-      try { await discoveredInflight[chain]; } catch { /* fall through to a fresh attempt */ }
-      if (!force && discoveredCache[chain]) return discoveredCache[chain];
+    if (discoveredCache[cacheKey] && !force) return discoveredCache[cacheKey];
+    if (discoveredInflight[cacheKey]) {
+      try { await discoveredInflight[cacheKey]; } catch { /* fall through to a fresh attempt */ }
+      if (!force && discoveredCache[cacheKey]) return discoveredCache[cacheKey];
       continue; // force, or no cache after a failed flight: loop and start fresh
     }
     break;
   }
   const p = (async () => {
     const res = await findUsedAddresses({
-      deriveAddress: ({ change, index }) => deriveTaproot(seed, net(chain), { account: 0, change, index }).address,
+      account: accountAtStart,
+      deriveAddress: ({ change, index }) => deriveTaproot(seed, net(chain), { account: accountAtStart, change, index }).address,
       checkBalance: async (address) => (await bridge('/api/balance', { chain, address })).confirmedSat,
     });
-    if (res.lastReceiveIndex >= 0) {
+    if (res.lastReceiveIndex >= 0 && accountAtStart === currentAccount) {
       recvIndex[chain] = Math.max(recvIndex[chain], res.lastReceiveIndex);
       persistAddrState();
     }
-    discoveredCache[chain] = res;
+    discoveredCache[cacheKey] = res;
     return res;
   })();
-  discoveredInflight[chain] = p;
+  discoveredInflight[cacheKey] = p;
   try { return await p; }
-  finally { if (discoveredInflight[chain] === p) discoveredInflight[chain] = null; }
+  finally { if (discoveredInflight[cacheKey] === p) discoveredInflight[cacheKey] = null; }
 }
 
 async function refreshBalances() {
@@ -368,13 +670,27 @@ async function refreshNodeStatus() {
 }
 
 function showRecvAddr() {
-  const addr = deriveTaproot(seed, net(recvChain), { account: 0, change: 0, index: recvIndex[recvChain] }).address;
+  // KAT receive follows the selected KAT network (regtest bcrt / testnet
+  // tkat / mainnet kat); Bitcoin stays regtest-only and is labelled so.
+  const recvNetwork = recvChain === 'kat' ? NETWORKS[katNetworkKey] : NETWORKS.btcRegtest;
+  const addr = deriveTaproot(seed, recvNetwork, { account: currentAccount, change: 0, index: recvIndex[recvChain] }).address;
   $('recv-addr').textContent = addr;
+  $('recv-note').textContent = recvChain === 'btc'
+    ? 'Bitcoin regtest address (test coins only) — this is not a KAT address. A new address is used each time you receive.'
+    : katNetworkKey === 'katRegtest'
+      ? 'KAT regtest address — give this to whoever is sending you test coins. A new address is used each time you receive; this one is current.'
+      : `${KAT_NETWORKS[katNetworkKey].label} address preview — balances UNKNOWN and sending unavailable in this build. Do not send regtest coins here.`;
+  const mainAddr = deriveTaproot(seed, NETWORKS.katMain, { account: currentAccount, change: 0, index: recvIndex.kat }).address;
+  $('kat-main-addr').textContent = mainAddr;
+  renderDashboard();
 }
 $('btn-copy-addr').onclick = async () => {
   try { await navigator.clipboard.writeText($('recv-addr').textContent); showOk('Address copied.'); } catch { showErr('Copy failed — long-press the address to copy it.'); }
 };
 $('btn-new-addr').onclick = () => { recvIndex[recvChain]++; persistAddrState(); showRecvAddr(); };
+$('btn-copy-main-addr').onclick = async () => {
+  try { await navigator.clipboard.writeText($('kat-main-addr').textContent); showOk('KAT mainnet address copied.'); } catch { showErr('Copy failed — long-press the address to copy it.'); }
+};
 
 async function refreshHistory() {
   const list = $('history-list');
@@ -428,6 +744,110 @@ async function refreshRunes() {
   } catch (e) { list.innerHTML = `<p class="sub">Runes unavailable: ${escapeHtml(e.message)}</p>`; }
 }
 
+// ------------------------------------------------------------- inscriptions
+// The wallet's own inscriptions, from the local ord index via the bridge
+// (POST /api/inscriptions — the page never talks to ord directly).
+// Every entry is a protected UTXO: the list marks it locked, tapping it
+// shows details + a safe preview, and there is NO send path for an
+// inscription here — ordinary sends never spend a protected output
+// (core.js refuses protected inputs; the only sanctioned move is a Rune
+// split). Previews are fetched via POST /api/inscription-content and
+// rendered from a blob URL: images in an <img>, text as textContent in a
+// <pre>, HTML/SVG in <iframe sandbox=""> (no scripts, no same-origin).
+// Anything else shows metadata only. Inscription content is untrusted —
+// it is never innerHTML'd, never eval'd, never loaded from an arbitrary URL.
+async function refreshInscriptions() {
+  const list = $('inscriptions-list');
+  const detail = $('inscription-detail');
+  detail.classList.add('hidden');
+  detail.innerHTML = '';
+  list.innerHTML = '<p class="sub">Loading…</p>';
+  try {
+    const addrs = (await discoverAddresses('kat')).entries.map((a) => a.address);
+    const r = await fetchInscriptions(bridge, addrs);
+    if (!r.connected) {
+      list.innerHTML = `<div class="note"><b>Not connected yet.</b> ${escapeHtml(r.reason || 'ord index not connected.')} Inscriptions need the ord index — this tab shows nothing until it is live. No inscription here is real until then, and none is invented.</div>`;
+      return;
+    }
+    if (!r.inscriptions.length) {
+      list.innerHTML = '<p class="sub">No inscriptions in this wallet yet.</p>';
+      return;
+    }
+    list.innerHTML = r.inscriptions.map((e) => `<div class="tx insc" data-insc="${escapeHtml(e.id)}" tabindex="0"><div class="mono">${escapeHtml(e.id)}</div><div class="sub">${escapeHtml(e.contentType)} · ${e.contentLength} bytes · block ${e.height} · at ${escapeHtml(e.address)}</div><div class="sub">🔒 Protected — locked, never spent as ordinary funds</div></div>`).join('');
+    list.querySelectorAll('[data-insc]').forEach((el) => {
+      el.onclick = () => showInscriptionDetail(r.inscriptions.find((x) => x.id === el.dataset.insc));
+    });
+  } catch (e) { list.innerHTML = `<p class="sub">Inscriptions unavailable: ${escapeHtml(e.message)}</p>`; }
+}
+
+async function showInscriptionDetail(e) {
+  const detail = $('inscription-detail');
+  detail.classList.remove('hidden');
+  const kind = previewKind(previewContentType(e));
+  detail.innerHTML = `<h3>Inscription</h3><div class="mono">${escapeHtml(e.id)}</div><div class="sub">Type: ${escapeHtml(e.contentType)} · ${e.contentLength} bytes · Block ${e.height} · Inscription #${e.number}</div><div class="sub">Owner: ${escapeHtml(e.address)}</div><div class="sub">Outpoint: ${escapeHtml(e.outpoint)} · Value: ${fmt(e.valueSat)} KAT${e.rune ? ' · Rune: ' + escapeHtml(e.rune) : ''}</div><div class="sub">🔒 Protected — this output is locked. Ordinary sends never spend it.</div><div id="insc-preview"><p class="sub">Loading preview…</p></div>`;
+  const prev = $('insc-preview');
+  if (kind === 'none') {
+    prev.innerHTML = `<p class="sub">No preview for this content type (${escapeHtml(previewContentType(e))}).</p>`;
+    return;
+  }
+  try {
+    const c = await fetchInscriptionContent(bridge, e.id);
+    const blob = new Blob([c.bytes], { type: c.contentType });
+    const url = URL.createObjectURL(blob);
+    prev.innerHTML = '';
+    if (kind === 'image') {
+      const img = document.createElement('img');
+      img.src = url;
+      img.alt = 'Inscription preview';
+      img.style.maxWidth = '100%';
+      prev.appendChild(img);
+    } else if (kind === 'text') {
+      const pre = document.createElement('pre');
+      pre.textContent = new TextDecoder('utf-8', { fatal: true }).decode(c.bytes);
+      prev.appendChild(pre);
+    } else { // 'html' (incl. SVG): sandboxed iframe — no scripts, no same-origin.
+      const f = document.createElement('iframe');
+      f.setAttribute('sandbox', '');
+      f.src = url;
+      f.style.width = '100%';
+      f.style.height = '300px';
+      f.style.border = '1px solid #343448';
+      prev.appendChild(f);
+    }
+  } catch (err) { prev.innerHTML = `<p class="sub">Preview unavailable: ${escapeHtml(err.message)}</p>`; }
+}
+
+// ------------------------------------------------------------- UTXOs
+// Read-only management view: real outputs from the bridge, each marked
+// spendable / protected / unknown. No freeze or manual selection exists
+// in this build, and protected/unknown outputs can never be picked here
+// or in Send — that is stated, not simulated.
+async function refreshUtxos() {
+  const list = $('utxo-list');
+  if (!BRIDGE_AVAILABLE) {
+    list.innerHTML = '<p class="sub">UNKNOWN — standalone mode has no bridge, so UTXOs cannot be listed. Nothing is guessed.</p>';
+    return;
+  }
+  list.innerHTML = '<p class="sub">Loading…</p>';
+  try {
+    const addrs = (await discoverAddresses('kat')).entries;
+    const res = await bridge('/api/utxos', { chain: 'kat', addresses: addrs });
+    const utxos = res.utxos || [];
+    if (!utxos.length) { list.innerHTML = '<p class="sub">No KAT regtest UTXOs for this account yet.</p>'; return; }
+    const gate = res.protectedKnown
+      ? 'Protection status verified against the ord index.'
+      : `Protection status UNKNOWN${res.protectedReason ? ' — ' + escapeHtml(res.protectedReason) : ''}. Sends are blocked until it can be verified.`;
+    list.innerHTML = `<p class="sub">${gate}</p>` + utxos.map((u) => {
+      const state = u.protected ? '🔒 Protected — holds a Rune or inscription, never spent as ordinary funds'
+        : u.protectionUnknown ? '⚠ Unknown status — excluded from sends until verified'
+        : 'Spendable';
+      const deriv = u.derivation ? ` · ${derivationPath(u.derivation.account ?? currentAccount, u.derivation.change, u.derivation.index)}` : '';
+      return `<div class="tx"><div class="amt">${fmt(u.value)} KAT</div><div class="mono">${escapeHtml(u.txid)}:${u.vout}</div><div class="sub">${state}${deriv}</div></div>`;
+    }).join('');
+  } catch (e) { list.innerHTML = `<p class="sub">UTXOs unavailable: ${escapeHtml(e.message)}</p>`; }
+}
+$('btn-refresh-utxos').onclick = () => refreshUtxos();
+
 // ------------------------------------------------------------- send
 // RTW-07: fee from the node's rate + the transaction's size. The bridge
 // falls back to a 2 sat/vB floor when estimatesmartfee has no data
@@ -448,6 +868,9 @@ async function getFeeRateSatVb(chain) {
 
 $('btn-review-send').onclick = async () => {
   clearMsg(); $('send-result').innerHTML = '';
+  if (sendChain === 'kat' && katNetworkKey !== 'katRegtest') {
+    return showErr(`${KAT_NETWORKS[katNetworkKey].label} sending is unavailable in this build — the bridge is regtest-only. Switch Settings → Network back to KAT Regtest to send test coins.`);
+  }
   const to = $('send-to').value.trim();
   const amount = parseFloat($('send-amount').value);
   if (!isValidAddress(to, net(sendChain))) return showErr('That address is not valid for ' + sendChain.toUpperCase() + ' regtest.');
@@ -479,14 +902,14 @@ $('btn-review-send').onclick = async () => {
     // No change output exists when the inputs cover amount + fee exactly —
     // verifying against a change address then would wrongly fail.
     const expectedChangeSat = spendable.reduce((s, u) => s + u.value, 0) - amountSat - feeSat;
-    const changeAddress = expectedChangeSat > 0 ? getChangeAddress(seed, net(sendChain), changeIndex) : null;
+    const changeAddress = expectedChangeSat > 0 ? getChangeAddress(seed, net(sendChain), changeIndex, currentAccount) : null;
     // PSBT (BIP174) send: build the unsigned PSBT, sign it on this device
     // (Taproot key-path — the tweaked keypair, see src/core.js), validate
     // the signed PSBT (structure + signatures + fee), then finalize it
     // into the broadcastable transaction. The PSBT is the auditable
     // artefact: a counterparty or the market can inspect it before anyone
     // signs, and nothing is broadcast until validation passes.
-    const built = buildPsbt({ network: net(sendChain), seed, utxos: spendable, toAddress: to, amountSat, feeSat, changeIndex, protectedOutpoints: protectedSet });
+    const built = buildPsbt({ network: net(sendChain), seed, utxos: spendable, toAddress: to, amountSat, feeSat, changeIndex, account: currentAccount, protectedOutpoints: protectedSet });
     const signed = signPsbt({ psbt: built.psbt, network: net(sendChain), seed, utxos: spendable });
     const psbtReport = validatePsbt(signed.psbt, { network: net(sendChain), protectedOutpoints: protectedSet });
     if (psbtReport.feeSat !== feeSat) throw new Error(`PSBT fee ${psbtReport.feeSat} sats does not match the estimated fee ${feeSat} sats — refusing to send`);
@@ -520,6 +943,13 @@ $('btn-cancel-send').onclick = () => { pendingSend = null; $('send-review').clas
 
 $('btn-confirm-send').onclick = async () => {
   if (!pendingSend) return;
+  // L-7: disable both buttons while the broadcast is in flight — a second
+  // click used to re-verify and re-broadcast the same hex (the node
+  // rejects the duplicate, but the UI then showed "Broadcast failed" for
+  // a transaction that already landed). Re-enabled in the finally below;
+  // after a success pendingSend is null, so a later click is a no-op.
+  $('btn-confirm-send').disabled = true;
+  $('btn-cancel-send').disabled = true;
   clearMsg();
   try {
     // RTW-02: re-verify the exact signed bytes against the approved intent
@@ -539,14 +969,31 @@ $('btn-confirm-send').onclick = async () => {
     pendingSend = null;
     $('send-review').classList.add('hidden');
     showErr('Broadcast failed: ' + e.message);
+  } finally {
+    $('btn-confirm-send').disabled = false;
+    $('btn-cancel-send').disabled = false;
   }
 };
 
 $('btn-refresh').onclick = () => refreshAll();
 $('btn-refresh-history').onclick = () => refreshHistory();
 $('btn-refresh-runes').onclick = () => refreshRunes();
+$('btn-refresh-inscriptions').onclick = () => refreshInscriptions();
 $('btn-kat-details').onclick = () => { $('kat-details').classList.toggle('hidden'); };
-async function refreshAll() { await refreshBalances(); await refreshNodeStatus(); await refreshRunes(); showRecvAddr(); }
+async function refreshAll() {
+  showRecvAddr();
+  if (!BRIDGE_AVAILABLE) {
+    $('bal-kat').textContent = '—';
+    $('bal-btc').textContent = '—';
+    $('sync-note').textContent = 'Balance UNKNOWN — standalone address mode. Balances and sends need the local bridge; addresses above are derived live on this device.';
+    $('node-status').textContent = 'Bridge offline in standalone address mode.';
+    return;
+  }
+  await refreshBalances(); await refreshNodeStatus(); await refreshRunes(); showRecvAddr();
+  if (katNetworkKey !== 'katRegtest') {
+    $('sync-note').textContent = `${KAT_NETWORKS[katNetworkKey].label} preview — the KAT balance shown is regtest (bridge); ${KAT_NETWORKS[katNetworkKey].label} balance is UNKNOWN and sending there is unavailable.`;
+  }
+}
 
 // ------------------------------------------------------------- contributor mode
 // Wired to the rewards design (decisions.md Q21–Q24 + rewards Phase A):
@@ -613,11 +1060,21 @@ $('contributor-toggle').onchange = (e) => {
   if (on) refreshContributorStatus();
   else { const el = $('contributor-status'); if (el) { el.innerHTML = ''; el.classList.add('hidden'); } }
 };
-$('btn-show-seed').onclick = () => {
-  $('seed-words').innerHTML = mnemonic.split(' ').map((w, i) => `<span><b>${i + 1}.</b>${escapeHtml(w)}</span>`).join('');
-  $('seed-box').classList.remove('hidden');
+$('btn-show-seed').onclick = async () => {
+  clearMsg();
+  const pass = $('seed-pass').value;
+  if (!pass) return showErr('Enter your wallet password to reveal the phrase.');
+  try {
+    const vault = await decryptVault(localStorage.getItem(VAULT_KEY), pass);
+    $('seed-pass').value = '';
+    $('seed-words').innerHTML = vault.mnemonic.split(' ').map((w, i) => `<span><b>${i + 1}.</b>${escapeHtml(w)}</span>`).join('');
+    $('seed-passphrase-note').textContent = vault.bip39Passphrase
+      ? 'A BIP39 passphrase is also set on this wallet (not shown). The words alone will not recover these accounts — you need the passphrase too.'
+      : 'No BIP39 passphrase is set on this wallet.';
+    $('seed-box').classList.remove('hidden');
+  } catch { showErr('Wrong password — phrase not shown.'); }
 };
-$('btn-hide-seed').onclick = () => { $('seed-box').classList.add('hidden'); $('seed-words').innerHTML = ''; };
+$('btn-hide-seed').onclick = () => { $('seed-box').classList.add('hidden'); $('seed-words').innerHTML = ''; $('seed-passphrase-note').textContent = ''; $('seed-pass').value = ''; };
 
 // ------------------------------------------------------------- boot
 if (hasVault()) showScreen('unlock');

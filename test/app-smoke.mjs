@@ -42,7 +42,7 @@ const { document } = window;
 // jsdom also has no fetch — bridge Node's fetch in the same way.
 try { window.crypto.subtle = webcrypto.subtle; } catch { Object.defineProperty(window.crypto, 'subtle', { value: webcrypto.subtle }); }
 window.fetch = fetch;
-window.__BRIDGE_TOKEN__ = process.env.BRIDGE_TOKEN; // RTW-04 test hook (dev/test only)
+window.prompt = () => process.env.BRIDGE_TOKEN; // L-12: no test hook in the app — the harness answers the token prompt instead
 
 // The bundle is an IIFE that boots on load; eval it inside the jsdom window.
 window.eval(bundle);
@@ -58,6 +58,7 @@ console.log('setup screen visible');
 $('btn-restore').click();
 $('restore-phrase').value = TEST_MNEMONIC;
 $('restore-pass').value = TEST_PASSWORD;
+$('restore-pass2').value = TEST_PASSWORD;
 $('btn-do-restore').click();
 await waitFor(() => !$('screen-main').classList.contains('hidden'), 'main screen after restore', 30000);
 console.log('restored test wallet, main screen visible');
@@ -189,8 +190,9 @@ console.log('Runes tab shows real ord data (GENESIS + KILLAH + inscription)');
 // 9. Lock + unlock round-trip with the same password.
 // RTW-01: show the seed first, then lock — no phrase text may remain in
 // the DOM after locking.
+$('seed-pass').value = TEST_PASSWORD;
 $('btn-show-seed').click();
-if (!$('seed-words').textContent.includes('abandon')) throw new Error('RTW-01: seed panel should show the test words while open');
+await waitFor(() => $('seed-words').textContent.includes('abandon'), 'password-gated seed panel', 30000);
 $('btn-lock').click();
 await waitFor(() => !$('screen-unlock').classList.contains('hidden'), 'lock screen', 10000);
 if ($('seed-words').innerHTML !== '') throw new Error('RTW-01: #seed-words must be cleared on lock');
@@ -211,12 +213,13 @@ console.log('lock/unlock round-trip OK');
   const d2 = w2.document;
   try { w2.crypto.subtle = webcrypto.subtle; } catch { Object.defineProperty(w2.crypto, 'subtle', { value: webcrypto.subtle }); }
   w2.fetch = fetch;
-  w2.__BRIDGE_TOKEN__ = process.env.BRIDGE_TOKEN;
+  w2.prompt = () => process.env.BRIDGE_TOKEN; // L-12: answer the token prompt instead of the removed test hook
   w2.eval(bundle);
   const $2 = (id) => d2.getElementById(id);
   $2('btn-create').click();
   $2('create-pass').value = TEST_PASSWORD;
   $2('create-pass2').value = TEST_PASSWORD;
+  $2('local-only-check').checked = true;
   $2('btn-gen').click();
   if ([...d2.querySelectorAll('#words span')].length !== 12) throw new Error('create flow must render 12 words');
   if ($2('backup-check-box').classList.contains('hidden')) throw new Error('backup check box must appear after generating words');
@@ -242,7 +245,9 @@ console.log('lock/unlock round-trip OK');
   const pos3 = readPrompt();
   for (const p of pos3) pick2(words2[p]);
   if (!$2('backup-check-status').textContent.includes('Correct')) throw new Error('correct backup answer must pass, got: ' + $2('backup-check-status').textContent);
-  if ($2('btn-finish-create').disabled) throw new Error('finish must enable after the backup check passes');
+  $2('safety-check').checked = true;
+  $2('safety-check').dispatchEvent(new w2.Event('change', { bubbles: true }));
+  if ($2('btn-finish-create').disabled) throw new Error('finish must enable after backup check + safety checklist');
   $2('btn-finish-create').click();
   await waitFor(() => !$2('screen-main').classList.contains('hidden'), 'main screen after create with backup verification', 30000);
   console.log('Backup verification in create flow OK (fresh jsdom): wrong answer refused, right answer + checkbox opened the wallet');
