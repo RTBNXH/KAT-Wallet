@@ -34558,6 +34558,195 @@
     return { id, contentType, contentLength, dataBase64: res.dataBase64, bytes };
   }
 
+  // src/vault-lifecycle.js
+  var AUTO_LOCK_OPTIONS = [0, 1, 5, 15, 60, "never"];
+  var DEFAULT_AUTO_LOCK_MINUTES = 15;
+  var SETTINGS_KEY = "kat-wallet-settings-v1";
+  var SESSION_KEY = "kat-wallet-session-v1";
+  var HEARTBEAT_MS = 5e3;
+  var TOUCH_DEBOUNCE_MS = 5e3;
+  function normalizeAutoLock(value2) {
+    if (value2 === "never") return "never";
+    const n = typeof value2 === "string" && value2.trim() !== "" ? Number(value2) : value2;
+    return AUTO_LOCK_OPTIONS.includes(n) ? n : DEFAULT_AUTO_LOCK_MINUTES;
+  }
+  function loadSettings(storage) {
+    try {
+      const raw = storage?.getItem(SETTINGS_KEY);
+      const parsed = raw ? JSON.parse(raw) : null;
+      return { autoLockMinutes: normalizeAutoLock(parsed?.autoLockMinutes) };
+    } catch {
+      return { autoLockMinutes: DEFAULT_AUTO_LOCK_MINUTES };
+    }
+  }
+  function saveSettings(storage, settings) {
+    const clean2 = { autoLockMinutes: normalizeAutoLock(settings?.autoLockMinutes) };
+    try {
+      storage?.setItem(SETTINGS_KEY, JSON.stringify(clean2));
+    } catch {
+    }
+    return clean2;
+  }
+  function loadLastActive(storage) {
+    try {
+      const raw = storage?.getItem(SESSION_KEY);
+      const parsed = raw ? JSON.parse(raw) : null;
+      const ts = parsed?.lastActiveTimestamp;
+      return Number.isFinite(ts) ? ts : null;
+    } catch {
+      return null;
+    }
+  }
+  function saveLastActive(storage, ts) {
+    try {
+      storage?.setItem(SESSION_KEY, JSON.stringify({ lastActiveTimestamp: ts }));
+    } catch {
+    }
+  }
+  function clearLastActive(storage) {
+    try {
+      storage?.removeItem(SESSION_KEY);
+    } catch {
+    }
+  }
+  function isSessionExpired({ autoLockMinutes, lastActiveTimestamp, now = Date.now() }) {
+    const limit = normalizeAutoLock(autoLockMinutes);
+    if (limit === "never") return false;
+    if (!Number.isFinite(lastActiveTimestamp) || !Number.isFinite(now)) return true;
+    if (lastActiveTimestamp > now) return true;
+    return now - lastActiveTimestamp >= limit * 6e4;
+  }
+  function routeForState({ hasVault: hasVault2, unlocked, expired }) {
+    if (!hasVault2) return "setup";
+    if (!unlocked || expired) return "unlock";
+    return "main";
+  }
+  var VaultSession = class {
+    constructor({
+      storage = null,
+      now = () => Date.now(),
+      onLock = () => {
+      },
+      isUnlocked = () => false,
+      heartbeatMs = HEARTBEAT_MS,
+      touchDebounceMs = TOUCH_DEBOUNCE_MS,
+      setIntervalFn = (fn, ms) => setInterval(fn, ms),
+      clearIntervalFn = (id) => clearInterval(id)
+    } = {}) {
+      this.storage = storage;
+      this.now = now;
+      this.onLock = onLock;
+      this.isUnlocked = isUnlocked;
+      this.heartbeatMs = heartbeatMs;
+      this.touchDebounceMs = touchDebounceMs;
+      this.setIntervalFn = setIntervalFn;
+      this.clearIntervalFn = clearIntervalFn;
+      this.settings = loadSettings(storage);
+      this.lastActiveTimestamp = loadLastActive(storage);
+      this.lastPersistedAt = 0;
+      this.heartbeatId = null;
+    }
+    get autoLockMinutes() {
+      return this.settings.autoLockMinutes;
+    }
+    setAutoLock(value2) {
+      this.settings = saveSettings(this.storage, { autoLockMinutes: value2 });
+      return this.settings.autoLockMinutes;
+    }
+    expired(at = this.now()) {
+      return isSessionExpired({
+        autoLockMinutes: this.autoLockMinutes,
+        lastActiveTimestamp: this.lastActiveTimestamp,
+        now: at
+      });
+    }
+    // Boot/mount validation — call BEFORE rendering account data.
+    // Returns the route; an expired marker is cleared so it cannot be
+    // replayed, and if something is somehow unlocked with an expired
+    // session the lock callback fires first.
+    validateOnBoot({ hasVault: hasVault2, unlocked }) {
+      const expired = this.expired();
+      if (expired) {
+        this.lastActiveTimestamp = null;
+        clearLastActive(this.storage);
+        if (unlocked) this.onLock("expired");
+      }
+      return routeForState({ hasVault: hasVault2, unlocked, expired });
+    }
+    startSession() {
+      this.touchSession({ force: true });
+      this.startHeartbeat();
+    }
+    // Activity touch, debounced: in-memory lastActive always moves (so
+    // steady activity never locks mid-use), but the persisted marker is
+    // written at most once per debounce window. A crash therefore leaves
+    // a marker up to one window stale — that only locks earlier, never
+    // later. Touches while locked are ignored: clicking around the
+    // unlock screen must not manufacture a session.
+    touchSession({ force = false } = {}) {
+      if (!this.isUnlocked()) return false;
+      const at = this.now();
+      this.lastActiveTimestamp = at;
+      if (force || at - this.lastPersistedAt >= this.touchDebounceMs) {
+        saveLastActive(this.storage, at);
+        this.lastPersistedAt = at;
+      }
+      return true;
+    }
+    flushSession() {
+      if (this.isUnlocked() && Number.isFinite(this.lastActiveTimestamp)) {
+        saveLastActive(this.storage, this.lastActiveTimestamp);
+        this.lastPersistedAt = this.now();
+      }
+    }
+    // Returns true when the session was expired (and the lock fired, if
+    // unlocked). Safe to call from heartbeat, visibility, focus, and
+    // before sensitive actions (signing, network switch).
+    checkExpiry(reason = "expired") {
+      if (!this.expired()) return false;
+      const wasUnlocked = this.isUnlocked();
+      this.markLocked();
+      if (wasUnlocked) this.onLock(reason);
+      return true;
+    }
+    handleVisibilityChange(visibilityState) {
+      if (visibilityState === "hidden") {
+        this.flushSession();
+        return false;
+      }
+      if (visibilityState === "visible") {
+        if (this.checkExpiry("expired")) return true;
+        this.touchSession();
+      }
+      return false;
+    }
+    startHeartbeat() {
+      if (this.heartbeatId !== null) return;
+      this.heartbeatId = this.setIntervalFn(() => {
+        if (!this.isUnlocked()) {
+          this.stopHeartbeat();
+          return;
+        }
+        this.checkExpiry("expired");
+      }, this.heartbeatMs);
+      if (this.heartbeatId && typeof this.heartbeatId.unref === "function") this.heartbeatId.unref();
+    }
+    stopHeartbeat() {
+      if (this.heartbeatId !== null) {
+        this.clearIntervalFn(this.heartbeatId);
+        this.heartbeatId = null;
+      }
+    }
+    // Lock bookkeeping: stop the heartbeat and drop the session marker.
+    // Secret clearing itself is the caller's job (app.js lockVault).
+    markLocked() {
+      this.stopHeartbeat();
+      this.lastActiveTimestamp = null;
+      this.lastPersistedAt = 0;
+      clearLastActive(this.storage);
+    }
+  };
+
   // app/app.js
   globalThis.Buffer = import_buffer.Buffer;
   if (typeof window !== "undefined" && window.top !== window.self) {
@@ -34567,6 +34756,18 @@
   var BRIDGE = "http://127.0.0.1:8787";
   var BRIDGE_AVAILABLE = typeof location !== "undefined" && ["127.0.0.1", "localhost"].includes(location.hostname);
   var VAULT_KEY = "kat-wallet-vault-v1";
+  function safeStorage() {
+    try {
+      return localStorage;
+    } catch {
+      return null;
+    }
+  }
+  var vaultSession = new VaultSession({
+    storage: safeStorage(),
+    isUnlocked: () => !!seed,
+    onLock: (reason) => lockVault(reason)
+  });
   var ADDR_STATE_KEY = "kat-wallet-addr-state-v1";
   var FEE_RATE_FALLBACK_SAT_VB = 2;
   var $ = (id) => document.getElementById(id);
@@ -34742,7 +34943,18 @@
   var net = (chain2) => chain2 === "kat" ? NETWORKS.katRegtest : NETWORKS.btcRegtest;
   function showScreen(name) {
     for (const s of ["setup", "unlock", "main"]) $("screen-" + s).classList.toggle("hidden", s !== name);
+    const lockBtn = $("btn-lock-now-header");
+    if (lockBtn) lockBtn.classList.toggle("hidden", name !== "main");
     clearMsg();
+  }
+  function syncAutoLockControls() {
+    const sel = $("settings-autolock");
+    if (sel) sel.value = String(vaultSession.autoLockMinutes);
+    const warn = $("autolock-never-warning");
+    if (warn) warn.classList.toggle("hidden", vaultSession.autoLockMinutes !== "never");
+  }
+  function guardSession() {
+    return !vaultSession.checkExpiry("expired");
   }
   function hasVault() {
     try {
@@ -34751,7 +34963,36 @@
       return false;
     }
   }
+  var clipboardClearTimer = null;
+  var sensitiveClipboardPending = false;
+  function scheduleSensitiveClipboardClear() {
+    if (clipboardClearTimer) clearTimeout(clipboardClearTimer);
+    sensitiveClipboardPending = true;
+    clipboardClearTimer = setTimeout(() => {
+      clipboardClearTimer = null;
+      sensitiveClipboardPending = false;
+      try {
+        navigator.clipboard?.writeText("");
+      } catch {
+      }
+    }, 6e4);
+  }
+  function clearSensitiveClipboard() {
+    if (clipboardClearTimer) {
+      clearTimeout(clipboardClearTimer);
+      clipboardClearTimer = null;
+    }
+    if (sensitiveClipboardPending) {
+      sensitiveClipboardPending = false;
+      try {
+        navigator.clipboard?.writeText("");
+      } catch {
+      }
+    }
+  }
   function clearSensitiveUI() {
+    clearSensitiveClipboard();
+    bridgeToken = null;
     draftMnemonic = null;
     if (seed) {
       try {
@@ -34811,10 +35052,44 @@
     if (bcp) bcp.textContent = "";
     const bcb = $("backup-check-box");
     if (bcb) bcb.classList.add("hidden");
+    for (const id of ["history-list", "runes-list", "inscriptions-list", "utxo-list", "inscription-detail", "contributor-status"]) {
+      const el = $(id);
+      if (el) el.innerHTML = "";
+    }
+    for (const id of ["inscription-detail", "contributor-status"]) {
+      const el = $(id);
+      if (el) el.classList.add("hidden");
+    }
+    for (const id of ["bal-kat", "bal-btc"]) {
+      const el = $(id);
+      if (el) el.textContent = "\u2026";
+    }
+    const sn = $("sync-note");
+    if (sn) sn.textContent = "";
+    const ns = $("node-status");
+    if (ns) ns.textContent = "\u2026";
+    const dp = $("dash-path");
+    if (dp) dp.textContent = "";
+    const sp = $("settings-path");
+    if (sp) sp.textContent = "";
+    const ap = $("account-pill");
+    if (ap) ap.textContent = "Account 1";
+    const np = $("network-pill");
+    if (np) np.textContent = "KAT Regtest \xB7 bcrt";
+    discoveredCache = {};
+    discoveredInflight = {};
   }
-  function lock() {
+  function lockVault(reason = "manual") {
+    vaultSession.markLocked();
     clearSensitiveUI();
     showScreen("unlock");
+    try {
+      window.dispatchEvent(new CustomEvent("vaultLocked", { detail: { reason } }));
+    } catch {
+    }
+  }
+  function lock() {
+    lockVault("manual");
   }
   var draftMnemonic = null;
   var backupPositions = [];
@@ -34910,7 +35185,8 @@
     if (!draftMnemonic) return showErr("Generate your words first.");
     try {
       await navigator.clipboard.writeText(draftMnemonic);
-      showOk("Words copied \u2014 clear your clipboard after writing them down. Paper is safer.");
+      scheduleSensitiveClipboardClear();
+      showOk("Words copied \u2014 the clipboard clear will be attempted in 60 seconds, and immediately if you lock. Paper is safer.");
     } catch {
       showErr("Copy failed \u2014 reveal the words and write them down instead.");
     }
@@ -35088,9 +35364,33 @@
     lock();
     showOk("Wallet locked.");
   };
+  $("btn-lock-now-header").onclick = () => {
+    lock();
+    showOk("Wallet locked.");
+  };
+  $("btn-lock-now-settings").onclick = () => {
+    lock();
+    showOk("Wallet locked.");
+  };
+  $("settings-autolock").onchange = () => {
+    const value2 = vaultSession.setAutoLock($("settings-autolock").value);
+    syncAutoLockControls();
+    if (value2 === "never") {
+      showOk("Auto-lock off (Never). The wallet stays unlocked until you lock it or close it \u2014 see the warning in Settings.");
+      return;
+    }
+    if (vaultSession.checkExpiry("expired")) {
+      showOk("Wallet locked \u2014 the new auto-lock limit had already passed.");
+      return;
+    }
+    vaultSession.touchSession({ force: true });
+    showOk(value2 === 0 ? "Auto-lock set to lock immediately." : `Auto-lock set to ${value2} minute${value2 === 1 ? "" : "s"} of inactivity.`);
+  };
   function enterMain() {
+    vaultSession.startSession();
     showScreen("main");
     syncSettingsControls();
+    syncAutoLockControls();
     showRecvAddr();
     restoreContributorToggle();
     refreshAll();
@@ -35139,6 +35439,8 @@
     $("settings-network").focus();
   };
   $("settings-account").onchange = () => {
+    if (!guardSession()) return;
+    vaultSession.touchSession();
     const next = parseInt($("settings-account").value, 10) || 0;
     if (next === currentAccount) return;
     persistAddrState();
@@ -35151,6 +35453,8 @@
     showOk(`Switched to Account ${next + 1} (${derivationPath(next)}). Balances re-scan through the bridge; standalone they stay UNKNOWN.`);
   };
   $("settings-network").onchange = () => {
+    if (!guardSession()) return;
+    vaultSession.touchSession();
     katNetworkKey = KAT_NETWORKS[$("settings-network").value] ? $("settings-network").value : "katRegtest";
     persistAddrState();
     showRecvAddr();
@@ -35451,6 +35755,8 @@
     return FEE_RATE_FALLBACK_SAT_VB;
   }
   $("btn-review-send").onclick = async () => {
+    if (!guardSession()) return;
+    vaultSession.touchSession({ force: true });
     clearMsg();
     $("send-result").innerHTML = "";
     if (sendChain === "kat" && katNetworkKey !== "katRegtest") {
@@ -35520,6 +35826,8 @@ Inputs: ${decoded.inputs} \xB7 Tx size: ${hex.length / 2} bytes (signed on this 
   };
   $("btn-confirm-send").onclick = async () => {
     if (!pendingSend) return;
+    if (!guardSession()) return;
+    vaultSession.touchSession({ force: true });
     $("btn-confirm-send").disabled = true;
     $("btn-cancel-send").disabled = true;
     clearMsg();
@@ -35642,6 +35950,8 @@ Inputs: ${decoded.inputs} \xB7 Tx size: ${hex.length / 2} bytes (signed on this 
     }
   };
   $("btn-show-seed").onclick = async () => {
+    if (!guardSession()) return;
+    vaultSession.touchSession();
     clearMsg();
     const pass = $("seed-pass").value;
     if (!pass) return showErr("Enter your wallet password to reveal the phrase.");
@@ -35661,8 +35971,22 @@ Inputs: ${decoded.inputs} \xB7 Tx size: ${hex.length / 2} bytes (signed on this 
     $("seed-passphrase-note").textContent = "";
     $("seed-pass").value = "";
   };
-  if (hasVault()) showScreen("unlock");
-  else showScreen("setup");
+  document.addEventListener("click", () => vaultSession.touchSession());
+  document.addEventListener("focusin", () => vaultSession.touchSession());
+  window.addEventListener("focus", () => {
+    if (!vaultSession.checkExpiry("expired")) vaultSession.touchSession();
+  });
+  document.addEventListener("visibilitychange", () => {
+    vaultSession.handleVisibilityChange(document.visibilityState);
+  });
+  window.addEventListener("pagehide", () => {
+    if (seed) lockVault("unmount");
+  });
+  window.addEventListener("pageshow", (e) => {
+    if (e.persisted && vaultSession.checkExpiry("expired")) showOk("Wallet locked \u2014 the session had expired.");
+  });
+  syncAutoLockControls();
+  showScreen(vaultSession.validateOnBoot({ hasVault: hasVault(), unlocked: !!seed }));
 })();
 /*! Bundled license information:
 
