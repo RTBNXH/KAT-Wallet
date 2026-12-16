@@ -21,6 +21,7 @@ import {
   fetchInscriptions, fetchInscriptionContent,
   previewKind, previewContentType,
 } from '../src/inscriptions.js';
+import { VaultSession } from '../src/vault-lifecycle.js';
 
 // M-1: frame-buster. `frame-ancestors 'none'` in a <meta> CSP tag is
 // ignored by browsers — it only works as an HTTP header, which a file
@@ -39,6 +40,17 @@ const BRIDGE = 'http://127.0.0.1:8787';
 // token that cannot exist there. The local bridge UI is served from loopback.
 const BRIDGE_AVAILABLE = typeof location !== 'undefined' && ['127.0.0.1', 'localhost'].includes(location.hostname);
 const VAULT_KEY = 'kat-wallet-vault-v1';
+// Vault lifecycle/session (src/vault-lifecycle.js): auto-lock setting
+// (0/1/5/15/60/never, default 15) + last-activity timestamp persist as
+// NON-SECRET localStorage settings. They can only force a lock sooner —
+// a fresh boot always starts locked because the seed is memory-only.
+// The lock callback is lockVault below (function declaration, hoisted).
+function safeStorage() { try { return localStorage; } catch { return null; } }
+const vaultSession = new VaultSession({
+  storage: safeStorage(),
+  isUnlocked: () => !!seed,
+  onLock: (reason) => lockVault(reason),
+});
 // RTW-05: plaintext address-usage state (see loadAddrState). localStorage
 // holds ONLY the encrypted vault plus these usage indices — never keys.
 const ADDR_STATE_KEY = 'kat-wallet-addr-state-v1';
@@ -174,7 +186,24 @@ const net = (chain) => (chain === 'kat' ? NETWORKS.katRegtest : NETWORKS.btcRegt
 // ------------------------------------------------------------- screens
 function showScreen(name) {
   for (const s of ['setup', 'unlock', 'main']) $('screen-' + s).classList.toggle('hidden', s !== name);
+  // Header Lock Now exists only while the wallet is unlocked (main).
+  const lockBtn = $('btn-lock-now-header');
+  if (lockBtn) lockBtn.classList.toggle('hidden', name !== 'main');
   clearMsg();
+}
+
+// Auto-lock settings UI: selector mirrors the persisted setting; the
+// Never warning banner shows exactly when 'never' is in effect.
+function syncAutoLockControls() {
+  const sel = $('settings-autolock');
+  if (sel) sel.value = String(vaultSession.autoLockMinutes);
+  const warn = $('autolock-never-warning');
+  if (warn) warn.classList.toggle('hidden', vaultSession.autoLockMinutes !== 'never');
+}
+function guardSession() {
+  // Sensitive-action gate: an expired session locks BEFORE the action,
+  // even if the 5s heartbeat has not fired yet.
+  return !vaultSession.checkExpiry('expired');
 }
 function hasVault() { try { return !!localStorage.getItem(VAULT_KEY); } catch { return false; } }
 
@@ -186,7 +215,33 @@ function hasVault() { try { return !!localStorage.getItem(VAULT_KEY); } catch { 
 // the mnemonic itself are immutable and cannot be zeroed — the variable is
 // dropped and the value becomes garbage-collectable; that limit is inherent
 // to the language, not a gap in this function.)
+// Sensitive-clipboard timer: copying the recovery phrase schedules a
+// best-effort clipboard clear after 60s. Locking cancels the timer and
+// attempts the clear immediately instead of leaving the phrase sitting
+// on the clipboard behind a lock screen. (Clipboard writes can be
+// refused by the browser — best-effort, never claimed as guaranteed.)
+let clipboardClearTimer = null;
+let sensitiveClipboardPending = false;
+function scheduleSensitiveClipboardClear() {
+  if (clipboardClearTimer) clearTimeout(clipboardClearTimer);
+  sensitiveClipboardPending = true;
+  clipboardClearTimer = setTimeout(() => {
+    clipboardClearTimer = null;
+    sensitiveClipboardPending = false;
+    try { navigator.clipboard?.writeText(''); } catch { /* refused — nothing more we can do */ }
+  }, 60000);
+}
+function clearSensitiveClipboard() {
+  if (clipboardClearTimer) { clearTimeout(clipboardClearTimer); clipboardClearTimer = null; }
+  if (sensitiveClipboardPending) {
+    sensitiveClipboardPending = false;
+    try { navigator.clipboard?.writeText(''); } catch { /* best-effort */ }
+  }
+}
+
 function clearSensitiveUI() {
+  clearSensitiveClipboard();
+  bridgeToken = null; // per-session bridge token does not survive a lock
   draftMnemonic = null;
   if (seed) { try { seed.fill(0); } catch { /* non-Buffer seed — drop the reference */ } }
   mnemonic = null; seed = null; bip39Passphrase = ''; pendingSend = null;
@@ -213,11 +268,35 @@ function clearSensitiveUI() {
   const bcs = $('backup-check-status'); if (bcs) bcs.textContent = '';
   const bcp = $('backup-check-prompt'); if (bcp) bcp.textContent = '';
   const bcb = $('backup-check-box'); if (bcb) bcb.classList.add('hidden');
+  // Account data rendered while unlocked must not sit in the DOM behind
+  // the lock screen either (balances, history, tokens, collectibles,
+  // UTXOs, node/contributor status, pills, derivation path).
+  for (const id of ['history-list', 'runes-list', 'inscriptions-list', 'utxo-list', 'inscription-detail', 'contributor-status']) {
+    const el = $(id); if (el) el.innerHTML = '';
+  }
+  for (const id of ['inscription-detail', 'contributor-status']) { const el = $(id); if (el) el.classList.add('hidden'); }
+  for (const id of ['bal-kat', 'bal-btc']) { const el = $(id); if (el) el.textContent = '…'; }
+  const sn = $('sync-note'); if (sn) sn.textContent = '';
+  const ns = $('node-status'); if (ns) ns.textContent = '…';
+  const dp = $('dash-path'); if (dp) dp.textContent = '';
+  const sp = $('settings-path'); if (sp) sp.textContent = '';
+  const ap = $('account-pill'); if (ap) ap.textContent = 'Account 1';
+  const np = $('network-pill'); if (np) np.textContent = 'KAT Regtest · bcrt';
+  discoveredCache = {}; discoveredInflight = {};
 }
-function lock() {
+
+// lockVault: the one lock path (Lock Now, auto-lock expiry, unmount,
+// wipe). Nullifies mnemonic/seed (seed bytes zeroed in
+// clearSensitiveUI), clears sensitive DOM inputs + clipboard timer,
+// stops the heartbeat + drops the session marker, routes to unlock,
+// and emits vaultLocked so any listener can drop its own state.
+function lockVault(reason = 'manual') {
+  vaultSession.markLocked();
   clearSensitiveUI();
   showScreen('unlock');
+  try { window.dispatchEvent(new CustomEvent('vaultLocked', { detail: { reason } })); } catch { /* event dispatch unavailable */ }
 }
+function lock() { lockVault('manual'); }
 
 // ------------------------------------------------------------- setup
 let draftMnemonic = null;
@@ -316,7 +395,7 @@ $('btn-reveal-words').onclick = () => {
 };
 $('btn-copy-words').onclick = async () => {
   if (!draftMnemonic) return showErr('Generate your words first.');
-  try { await navigator.clipboard.writeText(draftMnemonic); showOk('Words copied — clear your clipboard after writing them down. Paper is safer.'); }
+  try { await navigator.clipboard.writeText(draftMnemonic); scheduleSensitiveClipboardClear(); showOk('Words copied — the clipboard clear will be attempted in 60 seconds, and immediately if you lock. Paper is safer.'); }
   catch { showErr('Copy failed — reveal the words and write them down instead.'); }
 };
 // Import tabs: phrase is real; private-key import is honestly unavailable.
@@ -482,11 +561,30 @@ async function wipeWallet() {
 $('btn-wipe-from-lock').onclick = wipeWallet;
 $('btn-wipe').onclick = wipeWallet;
 $('btn-lock').onclick = () => { lock(); showOk('Wallet locked.'); };
+$('btn-lock-now-header').onclick = () => { lock(); showOk('Wallet locked.'); };
+$('btn-lock-now-settings').onclick = () => { lock(); showOk('Wallet locked.'); };
+$('settings-autolock').onchange = () => {
+  const value = vaultSession.setAutoLock($('settings-autolock').value);
+  syncAutoLockControls();
+  if (value === 'never') {
+    showOk('Auto-lock off (Never). The wallet stays unlocked until you lock it or close it — see the warning in Settings.');
+    return;
+  }
+  // Applying a shorter limit (incl. 0 = immediately) to an already-idle
+  // session locks now, not at some later heartbeat.
+  if (vaultSession.checkExpiry('expired')) { showOk('Wallet locked — the new auto-lock limit had already passed.'); return; }
+  vaultSession.touchSession({ force: true });
+  showOk(value === 0 ? 'Auto-lock set to lock immediately.' : `Auto-lock set to ${value} minute${value === 1 ? '' : 's'} of inactivity.`);
+};
 
 // ------------------------------------------------------------- main screen
 function enterMain() {
+  // Session starts on unlock/create/restore: fresh last-activity
+  // timestamp + 5s heartbeat. Account data renders only after this.
+  vaultSession.startSession();
   showScreen('main');
   syncSettingsControls();
+  syncAutoLockControls();
   showRecvAddr(); // pure derivation — show it immediately, don't wait on the node
   restoreContributorToggle(); // contributor preference (off by default) + status, if on
   refreshAll();
@@ -526,6 +624,8 @@ $('dash-addr').onclick = async () => {
 $('account-pill').onclick = () => { $('settings-panel').open = true; $('settings-account').focus(); };
 $('network-pill').onclick = () => { $('settings-panel').open = true; $('settings-network').focus(); };
 $('settings-account').onchange = () => {
+  if (!guardSession()) return;
+  vaultSession.touchSession();
   const next = parseInt($('settings-account').value, 10) || 0;
   if (next === currentAccount) return;
   persistAddrState(); // save the outgoing account's indices first
@@ -538,6 +638,8 @@ $('settings-account').onchange = () => {
   showOk(`Switched to Account ${next + 1} (${derivationPath(next)}). Balances re-scan through the bridge; standalone they stay UNKNOWN.`);
 };
 $('settings-network').onchange = () => {
+  if (!guardSession()) return;
+  vaultSession.touchSession();
   katNetworkKey = KAT_NETWORKS[$('settings-network').value] ? $('settings-network').value : 'katRegtest';
   persistAddrState();
   showRecvAddr();
@@ -867,6 +969,8 @@ async function getFeeRateSatVb(chain) {
 }
 
 $('btn-review-send').onclick = async () => {
+  if (!guardSession()) return; // expired session locks before any signing
+  vaultSession.touchSession({ force: true });
   clearMsg(); $('send-result').innerHTML = '';
   if (sendChain === 'kat' && katNetworkKey !== 'katRegtest') {
     return showErr(`${KAT_NETWORKS[katNetworkKey].label} sending is unavailable in this build — the bridge is regtest-only. Switch Settings → Network back to KAT Regtest to send test coins.`);
@@ -943,6 +1047,8 @@ $('btn-cancel-send').onclick = () => { pendingSend = null; $('send-review').clas
 
 $('btn-confirm-send').onclick = async () => {
   if (!pendingSend) return;
+  if (!guardSession()) return; // expired session locks before broadcast
+  vaultSession.touchSession({ force: true });
   // L-7: disable both buttons while the broadcast is in flight — a second
   // click used to re-verify and re-broadcast the same hex (the node
   // rejects the duplicate, but the UI then showed "Broadcast failed" for
@@ -1061,6 +1167,8 @@ $('contributor-toggle').onchange = (e) => {
   else { const el = $('contributor-status'); if (el) { el.innerHTML = ''; el.classList.add('hidden'); } }
 };
 $('btn-show-seed').onclick = async () => {
+  if (!guardSession()) return;
+  vaultSession.touchSession();
   clearMsg();
   const pass = $('seed-pass').value;
   if (!pass) return showErr('Enter your wallet password to reveal the phrase.');
@@ -1076,6 +1184,37 @@ $('btn-show-seed').onclick = async () => {
 };
 $('btn-hide-seed').onclick = () => { $('seed-box').classList.add('hidden'); $('seed-words').innerHTML = ''; $('seed-passphrase-note').textContent = ''; $('seed-pass').value = ''; };
 
+// ------------------------------------------------- lifecycle hooks
+// Activity touches (debounced 5s in VaultSession; ignored while
+// locked): clicks anywhere, focus returning to the window/fields.
+// Network switches and signing touch explicitly in their handlers.
+document.addEventListener('click', () => vaultSession.touchSession());
+document.addEventListener('focusin', () => vaultSession.touchSession());
+window.addEventListener('focus', () => {
+  // Focus is activity only if the session is still alive — validate
+  // the timestamp first, exactly like a visibility return.
+  if (!vaultSession.checkExpiry('expired')) vaultSession.touchSession();
+});
+// Dual-redundancy auto-lock: the 5s heartbeat (started on unlock) plus
+// visibilitychange re-validation, so a throttled background interval
+// cannot keep an expired session alive.
+document.addEventListener('visibilitychange', () => {
+  vaultSession.handleVisibilityChange(document.visibilityState);
+});
+// Unmount: leaving the page locks — the UI holds zero secrets after
+// unmount, and a bfcache restore lands on the unlock screen.
+window.addEventListener('pagehide', () => { if (seed) lockVault('unmount'); });
+// Remount (bfcache restore): re-validate the timestamp before any
+// account data is shown again.
+window.addEventListener('pageshow', (e) => {
+  if (e.persisted && vaultSession.checkExpiry('expired')) showOk('Wallet locked — the session had expired.');
+});
+
 // ------------------------------------------------------------- boot
-if (hasVault()) showScreen('unlock');
-else showScreen('setup');
+// Timestamp validation FIRST, before any account data renders: an
+// expired session marker is dropped and routing is no-vault -> setup,
+// locked/expired -> unlock, unlocked+fresh -> main. On a fresh boot
+// the seed is never in memory, so a vault always routes to unlock —
+// the persisted timestamp can never unlock anything by itself.
+syncAutoLockControls();
+showScreen(vaultSession.validateOnBoot({ hasVault: hasVault(), unlocked: !!seed }));

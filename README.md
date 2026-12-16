@@ -6,6 +6,8 @@ A UniSat-style wallet for the RTBNXH ecosystem — non-custodial, open, and buil
 
 ## Latest — newest first
 
+- **2026-12-16 — vault lifecycle + auto-lock:** fail-closed expiry, heartbeat/visibility lock, auto-lock selector with Never warning, Lock Now, seed zero-fill on lock; lifecycle tests 10/10, suite 115 pass. Standalone HTML excluded from push (size), regenerate via builder.
+
 - **2026-12-14 — Standalone setup redesign (real KAT):** UniSat-style welcome/create/import/dashboard/settings, BIP39 phrase verification, kat1/tkat/bcrt previews, account/network switching, legacy vaults still unlock; tests 105 pass / 0 fail / 1 skipped. Standalone single-file HTML (6.4 MB) exceeds push limits — regenerate with the standalone builder; source/bundle/tests pushed. Pre-audit, no real funds.
 - **2026-12-01 — Security fixes M-1/M-2/M-3 verified; Inscriptions tab; SLIP-0044 coin type 3001 (was placeholder 314); tests 92 pass.**
 - **2026-12-01 — Security fixes + PSBT + standalone land on main:** RTW-01..07 fixes (phrase clearing, signed-tx verify-against-intent, fail-closed BTC, hardened bridge, gap-limit 20, CSP, fee estimation + rotating change); full PSBT build/sign/validate for KAT + BTC (Taproot key-path via tweaked keypair) + backup verification in onboarding; contributor toggle wired to the locked rewards rules (1,000 KAT watched bond, monthly epochs, 1,000 KAT/month cap); standalone single-file wallet (6.09 MB, emblem inlined, hash-based CSP). Tests 59/59, integration + UI smoke passed on regtest. Coin type 314 still a placeholder — DeWayn's call. No audit yet; DeWayn's phone playthrough owed.

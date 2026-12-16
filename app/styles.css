@@ -67,6 +67,8 @@ textarea { min-height: 74px; resize: vertical; font-family: ui-monospace, Menlo,
 .err { background: #3A1212; border: 1px solid #7A2020; color: #FECACA; border-radius: 10px; padding: 10px 12px; margin: 10px 0; font-size: 15px; }
 .ok { background: #0F2A18; border: 1px solid #1F5C33; color: #BBF7D0; border-radius: 10px; padding: 10px 12px; margin: 10px 0; font-size: 15px; }
 .note { background: var(--bg); border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; margin: 10px 0; font-size: 14px; color: #E5E5E5; white-space: pre-wrap; }
+.warn-banner { background: #2A1E00; border-color: #6B4A00; color: #FDE68A; }
+#btn-lock-now-header { width: auto; padding: 8px 16px; }
 details { margin: 12px 0; }
 summary { cursor: pointer; font-weight: 700; padding: 8px 0; }
 details.derivation { background: var(--bg); border: 1px solid var(--border); border-radius: 10px; padding: 6px 12px; }

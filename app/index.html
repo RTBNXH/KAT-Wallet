@@ -27,6 +27,7 @@
     <h1><img class="logo-header" src="../assets/kat-emblem.png" alt="KAT token logo — black panther head on red with a cyan pulse line">KAT Wallet</h1>
     <p><span class="badge">REGTEST BRIDGE — TEST COINS ONLY · MAINNET IS PREVIEW-ONLY, NO REAL MONEY MOVES HERE</span></p>
     <p class="sub">Non-custodial. Your seed phrase never leaves this device. Balances and sends use only the local bridge on your computer (127.0.0.1:8787); standalone, balances are UNKNOWN.</p>
+    <button id="btn-lock-now-header" class="secondary hidden" type="button">Lock Now</button>
   </header>
   <div id="msg"></div>
 
@@ -300,8 +301,23 @@
       <h3>Export private key</h3>
       <div class="note"><b>Unavailable.</b> Private-key export is not implemented and stays disabled pending the outside audit. Your recovery phrase (above, password-gated) is the only export this wallet offers.</div>
       <button id="btn-export-privkey" class="secondary" disabled>Export private key — unavailable</button>
+      <h3>Security — auto-lock</h3>
+      <label>Lock the wallet after this much inactivity</label>
+      <select id="settings-autolock">
+        <option value="0">0 minutes — lock immediately</option>
+        <option value="1">1 minute</option>
+        <option value="5">5 minutes</option>
+        <option value="15" selected>15 minutes (default)</option>
+        <option value="60">60 minutes</option>
+        <option value="never">Never</option>
+      </select>
+      <p class="sub">Activity (clicks, focus, network switches, signing) restarts the timer. The setting and the last-activity time are stored on this device as plain settings — they are not secrets and cannot unlock the wallet; a fresh load always starts locked. Locking clears the seed from memory and from the screen.</p>
+      <div id="autolock-never-warning" class="note warn-banner hidden"><b>Warning: auto-lock is set to Never.</b> The wallet will stay unlocked until you lock it yourself or close it. Anyone who can use this device in the meantime can use the unlocked wallet. Use Lock Now whenever you walk away.</div>
+      <button id="btn-lock-now-settings" class="secondary" type="button">Lock Now</button>
+      <h3>Connected sites</h3>
+      <p class="sub" id="connected-sites-note">None — this standalone wallet has no dApp connection feature, so no site is connected and there is nothing to disconnect.</p>
       <h3>Lock &amp; forget</h3>
-      <button id="btn-lock" class="secondary">Lock wallet</button>
+      <button id="btn-lock" class="secondary">Lock Now</button>
       <button id="btn-wipe" class="danger">Forget this wallet on this device</button>
     </details>
 
