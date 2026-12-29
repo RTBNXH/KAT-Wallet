@@ -337,3 +337,15 @@ test('RTW-07: change goes to a fresh index per send', () => {
   assert.equal(chg1, getChangeAddress(seed, NETWORKS.btcRegtest, 1));
   assert.notEqual(chg0, chg1);
 });
+
+// KAT-2026-015: rare-sat-only / unclassified UTXOs never selected.
+test('015: rare-sat and unclassified UTXOs are excluded from selection', () => {
+  const mk = (n, v, extra = {}) => ({ txid: String(n).repeat(64).slice(0, 64), vout: 0, value: v, ...extra });
+  const rare = mk('c', 500000000, { rareSats: ['uncommon'] });
+  const unclassified = mk('d', 500000000, { hasClassified: false });
+  const plain = mk('e', 200000000);
+  assert.throws(() => selectSpendableUtxos([rare], 100000000, 1000), /Insufficient spendable funds/);
+  assert.throws(() => selectSpendableUtxos([unclassified], 100000000, 1000), /Insufficient spendable funds/);
+  const picked = selectSpendableUtxos([rare, unclassified, plain], 100000000, 1000);
+  assert.deepEqual(picked.map((u) => u.txid), [plain.txid]);
+});

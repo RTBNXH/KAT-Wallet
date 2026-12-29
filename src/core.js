@@ -443,10 +443,25 @@ export function outpointKey(txid, vout) { return `${txid}:${vout}`; }
 // still cannot spend a protected UTXO. allowProtectedOutpoints still wins
 // for the sanctioned split path (buildRuneSplitTx names the rune UTXO
 // there). The returned set is the UNION of both sources.
+// KAT-2026-015: rare-sat-only, rune/domain-bearing, spendable===false
+// and unclassified UTXOs are protected exactly like inscribed ones.
+const nonEmptyAsset = (v) => (Array.isArray(v) && v.length > 0)
+  || (v && typeof v === 'object' && Object.keys(v).length > 0)
+  || (typeof v === 'string' && v.length > 0) || v === true;
+export function isAssetProtectedUtxo(u) {
+  return !!u && (u.protected === true || u.spendable === false
+    || u.hasClassified === false || u.classified === false
+    || u.unclassified === true
+    || nonEmptyAsset(u.rareSat) || nonEmptyAsset(u.rareSats)
+    || nonEmptyAsset(u.rare_sat) || nonEmptyAsset(u.runes)
+    || nonEmptyAsset(u.runeBalances) || nonEmptyAsset(u.domain)
+    || nonEmptyAsset(u.domains) || nonEmptyAsset(u.katDomain)
+    || (Array.isArray(u.inscriptions) && u.inscriptions.length > 0));
+}
 function lockedOutpoints(utxos, protectedOutpoints) {
   const locked = new Set((protectedOutpoints instanceof Set ? [...protectedOutpoints] : protectedOutpoints || []).map((k) => String(k)));
   for (const u of utxos || []) {
-    if (u && u.protected === true) locked.add(outpointKey(u.txid, u.vout));
+    if (isAssetProtectedUtxo(u)) locked.add(outpointKey(u.txid, u.vout));
   }
   return locked;
 }

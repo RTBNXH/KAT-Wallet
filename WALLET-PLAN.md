@@ -3,6 +3,16 @@
 UniSat-style wallet for the Killah•Audio•Tools ecosystem. Web first, then iOS +
 Android from the same code. Written 2026-11-30. Status: v1 in progress (regtest only).
 
+> **Phase A gate (2026-12-29, KAT-2026-011/015/017/022):** before any
+> testnet (non-regtest) send/buy/broadcast ships from this plan, the
+> client must fresh-probe gateway1/2/3 and proceed only when both RAK
+> Ed25519 witnesses are VERIFIED and bound exactly to status + primary
+> height/hash (UNVERIFIED/fetch-fail/stale/disagreement = blocked), and
+> coin selection must exclude rare-sat-only and unclassified UTXOs
+> fail-closed. TV/console surfaces stay QR-paired watch-only: no seed,
+> password, or signing on TV. Mainnet NO-GO; hardware proof pending.
+
+
 ## 0. Decisions already locked (do not re-decide)
 
 - **Non-custodial (2026-11-30).** Keys are generated and held on the user's own
