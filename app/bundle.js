@@ -34184,10 +34184,17 @@
   function outpointKey(txid, vout) {
     return `${txid}:${vout}`;
   }
+  var nonEmptyAsset = (v) => Array.isArray(v) && v.length > 0 || v && typeof v === "object" && Object.keys(v).length > 0 || typeof v === "string" && v.length > 0 || v === true;
+  function isAssetProtectedUtxo(u) {
+    return !!u && (u.protected === true || u.spendable === false || u.hasClassified === false || u.classified === false || u.unclassified === true || nonEmptyAsset(u.rareSat) || nonEmptyAsset(u.rareSats) || nonEmptyAsset(u.rare_sat) || nonEmptyAsset(u.runes) || nonEmptyAsset(u.runeBalances) || nonEmptyAsset(u.domain) || nonEmptyAsset(u.domains) || nonEmptyAsset(u.katDomain) || u.pushEnvelope === true || u.push_envelope === true || u.hasPushEnvelope === true || u.rareSatOnly === true || u.isRareSat === true || nonEmptyAsset(u.pushEnvelopes) || nonEmptyAsset(u.envelopes) || Array.isArray(u.inscriptions) && u.inscriptions.length > 0);
+  }
+  function hasClassificationEvidence(u) {
+    return !!u && (u.hasClassified === true || typeof u.protected === "boolean" && typeof u.spendable === "boolean");
+  }
   function lockedOutpoints(utxos, protectedOutpoints) {
     const locked = new Set((protectedOutpoints instanceof Set ? [...protectedOutpoints] : protectedOutpoints || []).map((k) => String(k)));
     for (const u of utxos || []) {
-      if (u && u.protected === true) locked.add(outpointKey(u.txid, u.vout));
+      if (isAssetProtectedUtxo(u)) locked.add(outpointKey(u.txid, u.vout));
     }
     return locked;
   }
@@ -34200,7 +34207,7 @@
   }
   function selectSpendableUtxos(utxos, amountSat, feeSat, protectedOutpoints = []) {
     const locked = lockedOutpoints(utxos, protectedOutpoints);
-    const spendable = utxos.filter((u) => !locked.has(outpointKey(u.txid, u.vout)) && !u.protectionUnknown);
+    const spendable = utxos.filter((u) => !locked.has(outpointKey(u.txid, u.vout)) && !u.protectionUnknown && hasClassificationEvidence(u));
     spendable.sort((a, b) => a.value - b.value || (a.txid < b.txid ? -1 : a.txid > b.txid ? 1 : a.vout - b.vout));
     const need = amountSat + feeSat;
     const picked = [];

@@ -443,8 +443,9 @@ export function outpointKey(txid, vout) { return `${txid}:${vout}`; }
 // still cannot spend a protected UTXO. allowProtectedOutpoints still wins
 // for the sanctioned split path (buildRuneSplitTx names the rune UTXO
 // there). The returned set is the UNION of both sources.
-// KAT-2026-015: rare-sat-only, rune/domain-bearing, spendable===false
-// and unclassified UTXOs are protected exactly like inscribed ones.
+// KAT-2026-015: rare-sat-only, push-envelope, rune/domain-bearing,
+// spendable===false and unclassified UTXOs are protected exactly like
+// inscribed ones.
 const nonEmptyAsset = (v) => (Array.isArray(v) && v.length > 0)
   || (v && typeof v === 'object' && Object.keys(v).length > 0)
   || (typeof v === 'string' && v.length > 0) || v === true;
@@ -456,7 +457,18 @@ export function isAssetProtectedUtxo(u) {
     || nonEmptyAsset(u.rare_sat) || nonEmptyAsset(u.runes)
     || nonEmptyAsset(u.runeBalances) || nonEmptyAsset(u.domain)
     || nonEmptyAsset(u.domains) || nonEmptyAsset(u.katDomain)
+    || u.pushEnvelope === true || u.push_envelope === true
+    || u.hasPushEnvelope === true || u.rareSatOnly === true
+    || u.isRareSat === true
+    || nonEmptyAsset(u.pushEnvelopes) || nonEmptyAsset(u.envelopes)
     || (Array.isArray(u.inscriptions) && u.inscriptions.length > 0));
+}
+// KAT-2026-015: plain-send selection requires explicit classification
+// evidence (bridge stamps hasClassified from the local ord index, or
+// protected/spendable booleans). Flag-stripped UTXOs fail closed.
+export function hasClassificationEvidence(u) {
+  return !!u && (u.hasClassified === true
+    || (typeof u.protected === 'boolean' && typeof u.spendable === 'boolean'));
 }
 function lockedOutpoints(utxos, protectedOutpoints) {
   const locked = new Set((protectedOutpoints instanceof Set ? [...protectedOutpoints] : protectedOutpoints || []).map((k) => String(k)));
@@ -491,7 +503,8 @@ export function checkProtectionGate(chain, protectedKnown, protectedReason = '')
 // protected funds.
 export function selectSpendableUtxos(utxos, amountSat, feeSat, protectedOutpoints = []) {
   const locked = lockedOutpoints(utxos, protectedOutpoints);
-  const spendable = utxos.filter((u) => !locked.has(outpointKey(u.txid, u.vout)) && !u.protectionUnknown);
+  const spendable = utxos.filter((u) => !locked.has(outpointKey(u.txid, u.vout))
+    && !u.protectionUnknown && hasClassificationEvidence(u));
   spendable.sort((a, b) => a.value - b.value || (a.txid < b.txid ? -1 : a.txid > b.txid ? 1 : a.vout - b.vout));
   const need = amountSat + feeSat;
   const picked = [];
