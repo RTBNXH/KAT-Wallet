@@ -6,6 +6,8 @@ A UniSat-style wallet for the RTBNXH ecosystem — non-custodial, open, and buil
 
 ## Latest — newest first
 
+- **2026-12-29 — KATRUNES / Katoshi terminology:** KAT fungible assets display as **KATRUNES** (singular **KatRune**), inscriptions as **Katordinals**, smallest unit **Katoshi** (1 KAT = 100,000,000 Katoshi), fees **Katoshi/vB** (BTC keeps sat), **Rare KATs** (`rare-sats` API aliases kept). Asset selector: KAT / KatRunes / Katordinals / KATLAS / characters / domains (.kat/.kom/.rom/.8ie), protected UTXOs, PSBT safety, TV watch-only. Display only — `/runes` canonical, `/katrunes` alias pending gateway deploy. Spec: [KATRUNES.md](https://github.com/RTBNXH/Killah-Audio-Tools/blob/main/KATRUNES.md). Testnet live, no value; **mainnet NO-GO** until independent review.
+
 - **2026-12-16 — vault lifecycle + auto-lock:** fail-closed expiry, heartbeat/visibility lock, auto-lock selector with Never warning, Lock Now, seed zero-fill on lock; lifecycle tests 10/10, suite 115 pass. Standalone HTML excluded from push (size), regenerate via builder.
 
 - **2026-12-14 — Standalone setup redesign (real KAT):** UniSat-style welcome/create/import/dashboard/settings, BIP39 phrase verification, kat1/tkat/bcrt previews, account/network switching, legacy vaults still unlock; tests 105 pass / 0 fail / 1 skipped. Standalone single-file HTML (6.4 MB) exceeds push limits — regenerate with the standalone builder; source/bundle/tests pushed. Pre-audit, no real funds.
