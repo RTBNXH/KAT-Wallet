@@ -363,7 +363,17 @@ const routes = {
           const runeNames = Array.isArray(runes) ? runes.map((r) => r.spaced_rune || r.name) : Object.keys(runes);
           u.inscriptions = ins;
           u.runes = runes;
-          u.protected = ins.length > 0 || runeNames.length > 0 || info === null;
+          // KAT-2026-015: pass through rare-sat / push-envelope signals
+          // when the index reports them; stamp explicit classification
+          // evidence only when the index actually answered.
+          if (info?.rareSats || info?.rare_sat || info?.rareSat)
+            u.rareSats = info.rareSats || info.rare_sat || info.rareSat;
+          if (info?.pushEnvelope === true || info?.push_envelope === true)
+            u.pushEnvelope = true;
+          u.protected = ins.length > 0 || runeNames.length > 0 || info === null
+            || !!u.rareSats || u.pushEnvelope === true;
+          u.hasClassified = info !== null;
+          u.spendable = info !== null && !u.protected;
           if (info === null) u.protectionUnknown = true;
         }
         protectedKnown = true;

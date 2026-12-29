@@ -117,7 +117,7 @@ test('decodeTx parses a known transaction', () => {
 });
 
 test('coin control: selectSpendableUtxos excludes protected UTXOs, smallest-first', () => {
-  const mk = (n, v) => ({ txid: String(n).repeat(64).slice(0, 64), vout: 0, value: v, derivation: { account: 0, change: 0, index: 0 } });
+  const mk = (n, v) => ({ txid: String(n).repeat(64).slice(0, 64), vout: 0, value: v, hasClassified: true, derivation: { account: 0, change: 0, index: 0 } });
   const runeUtxo = mk('a', 10000); // holds a Rune — must never be picked
   const big = mk('b', 5000000000);
   const small = mk('c', 200000000);
@@ -280,7 +280,7 @@ test('RTW-03: protection gate blocks sends while asset status is unverified (bot
 test('RTW-03: an unknown-status UTXO is never selected as spendable', () => {
   const mk = (n, v, extra = {}) => ({ txid: String(n).repeat(64).slice(0, 64), vout: 0, value: v, derivation: { account: 0, change: 0, index: 0 }, ...extra });
   const unknown = mk('a', 500000000, { protectionUnknown: true }); // BTC, status unverified
-  const plain = mk('b', 200000000);
+  const plain = mk('b', 200000000, { hasClassified: true });
   // Unknown-status funds alone cannot cover the send — refused, never spent.
   assert.throws(() => selectSpendableUtxos([unknown], 100000000, 1000), /Insufficient spendable funds/);
   // Mixed: only the known-clean UTXO is picked.
@@ -339,13 +339,17 @@ test('RTW-07: change goes to a fresh index per send', () => {
 });
 
 // KAT-2026-015: rare-sat-only / unclassified UTXOs never selected.
-test('015: rare-sat and unclassified UTXOs are excluded from selection', () => {
+test('015: rare-sat/push-envelope/unclassified/flag-stripped UTXOs are excluded from selection', () => {
   const mk = (n, v, extra = {}) => ({ txid: String(n).repeat(64).slice(0, 64), vout: 0, value: v, ...extra });
   const rare = mk('c', 500000000, { rareSats: ['uncommon'] });
   const unclassified = mk('d', 500000000, { hasClassified: false });
-  const plain = mk('e', 200000000);
+  const plain = mk('e', 200000000, { hasClassified: true });
+  const push = mk('f', 500000000, { hasClassified: true, pushEnvelope: true });
+  const stripped = mk('g', 500000000); // no classification evidence
   assert.throws(() => selectSpendableUtxos([rare], 100000000, 1000), /Insufficient spendable funds/);
   assert.throws(() => selectSpendableUtxos([unclassified], 100000000, 1000), /Insufficient spendable funds/);
-  const picked = selectSpendableUtxos([rare, unclassified, plain], 100000000, 1000);
+  assert.throws(() => selectSpendableUtxos([push], 100000000, 1000), /Insufficient spendable funds/);
+  assert.throws(() => selectSpendableUtxos([stripped], 100000000, 1000), /Insufficient spendable funds/);
+  const picked = selectSpendableUtxos([rare, unclassified, push, stripped, plain], 100000000, 1000);
   assert.deepEqual(picked.map((u) => u.txid), [plain.txid]);
 });
